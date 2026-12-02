@@ -215,6 +215,13 @@ def test_vercel_service_binding_resolution(monkeypatch):
     monkeypatch.setenv("EMPLOYEE_PORTAL_URL", "https://employee-portal.internal.vercel.run/")
     assert resolve_site_target_base_url(demo_site) == "https://employee-portal.internal.vercel.run"
 
+    demo_with_prefix = SimpleNamespace(
+        is_authorized_demo_lab=True,
+        demo_test_base_url="http://127.0.0.1:4000/demo",
+        url="http://127.0.0.1:4000",
+    )
+    assert resolve_site_target_base_url(demo_with_prefix) == "http://127.0.0.1:4000/demo"
+
     prod_site = SimpleNamespace(
         is_authorized_demo_lab=False,
         demo_test_base_url=None,

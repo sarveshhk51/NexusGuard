@@ -5,15 +5,7 @@
       "root": "backend",
       "framework": "fastapi",
       "entrypoint": "app.main:app",
-      "buildCommand": "pip install -r requirements.txt",
-      "bindings": [
-        {
-          "type": "service",
-          "service": "employee-portal",
-          "format": "url",
-          "env": "EMPLOYEE_PORTAL_URL"
-        }
-      ]
+      "buildCommand": "pip install -r requirements.txt"
     },
     "employee-portal": {
       "root": "employee-portal",

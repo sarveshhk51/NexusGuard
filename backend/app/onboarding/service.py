@@ -12,6 +12,7 @@ import secrets
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 from sqlalchemy.orm import Session
 
 from app.onboarding.health import compute_site_health
@@ -527,7 +528,12 @@ class OnboardingService:
     ) -> MonitoredSite:
         if demo_test_base_url is not None:
             cleaned = demo_test_base_url.strip()
-            site.demo_test_base_url = ensure_safe_outbound_url(cleaned) if cleaned else None
+            if cleaned:
+                safe_origin = ensure_safe_outbound_url(cleaned)
+                path = (urlparse(cleaned).path or "").rstrip("/")
+                site.demo_test_base_url = f"{safe_origin}{path}" if path else safe_origin
+            else:
+                site.demo_test_base_url = None
         site.is_authorized_demo_lab = enabled
         self.record_audit(
             tenant_id=site.tenant_id,
