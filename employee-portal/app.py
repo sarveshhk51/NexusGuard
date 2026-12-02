@@ -199,6 +199,29 @@ app = FastAPI(
 )
 
 
+class _PrefixNormalizerMiddleware:
+    """Allow this service to run at '/' or under a mounted Vercel path prefix (e.g. '/demo')."""
+
+    def __init__(self, asgi_app, prefixes=("/demo", "/employee-portal")):
+        self.asgi_app = asgi_app
+        custom = os.getenv("PORTAL_BASE_PATH", "").strip().rstrip("/")
+        self.prefixes = tuple(dict.fromkeys(([custom] if custom else []) + list(prefixes)))
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path", "")
+            for prefix in self.prefixes:
+                if path == prefix or path.startswith(f"{prefix}/"):
+                    scope = dict(scope)
+                    scope["path"] = path[len(prefix):] or "/"
+                    scope["root_path"] = prefix
+                    break
+        await self.asgi_app(scope, receive, send)
+
+
+app.add_middleware(_PrefixNormalizerMiddleware)
+
+
 class LoginRequest(BaseModel):
     email: str
     password: str
@@ -810,6 +833,11 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
   </main>
 
   <script>
+    const PORTAL_BASE = (() => {
+      const m = window.location.pathname.match(new RegExp('^/(demo|employee-portal)(?=/|$)'));
+      return m ? m[0] : '';
+    })();
+
     function fmtMoney(v) {
       if (v === null || v === undefined) return 'Restricted';
       return '$' + Number(v).toLocaleString();
@@ -820,7 +848,7 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
       document.getElementById('loginError').textContent = '';
       const email = document.getElementById('email').value;
       const password = document.getElementById('password').value;
-      const res = await fetch('/api/portal/login', {
+      const res = await fetch(`${PORTAL_BASE}/api/portal/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password })
@@ -834,7 +862,7 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
     }
 
     async function loadPortalData() {
-      const meRes = await fetch('/api/portal/me');
+      const meRes = await fetch(`${PORTAL_BASE}/api/portal/me`);
       if (!meRes.ok) {
         document.getElementById('loginView').classList.remove('hidden');
         document.getElementById('portalView').classList.add('hidden');
@@ -851,7 +879,7 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
           ? 'HR Administrator scope: full directory and authorized synthetic compensation view.'
           : 'Employee scope: directory view with restricted visibility to your own compensation only.';
 
-      const empRes = await fetch('/api/portal/employees');
+      const empRes = await fetch(`${PORTAL_BASE}/api/portal/employees`);
       const empData = await empRes.json();
       const tbody = document.getElementById('employeesBody');
       tbody.innerHTML = '';
@@ -871,7 +899,7 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
 
       const payrollCard = document.getElementById('payrollCard');
       if (me.role === 'hr_admin') {
-        const payRes = await fetch('/api/portal/payroll');
+        const payRes = await fetch(`${PORTAL_BASE}/api/portal/payroll`);
         if (payRes.ok) {
           const payData = await payRes.json();
           const pBody = document.getElementById('payrollBody');
@@ -895,7 +923,7 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
     }
 
     async function signOut() {
-      await fetch('/api/portal/logout', { method: 'POST' });
+      await fetch(`${PORTAL_BASE}/api/portal/logout`, { method: 'POST' });
       await loadPortalData();
     }
 

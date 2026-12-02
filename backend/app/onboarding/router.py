@@ -4,6 +4,7 @@ All routes require a valid authenticated user session and enforce tenant ownersh
 """
 
 from datetime import datetime, timezone
+import os
 import secrets
 from typing import Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, status
@@ -19,7 +20,7 @@ from app.onboarding.service import (
     SUPPORTED_RUNTIMES,
     sign_authorized_test_request,
 )
-from app.onboarding.verification import ensure_safe_outbound_url
+from app.onboarding.verification import ensure_safe_outbound_url, resolve_site_target_base_url
 from app.websocket.manager import ws_manager
 
 router = APIRouter(prefix="/api/sites", tags=["Website Onboarding & Credentials"])
@@ -325,9 +326,8 @@ async def initiate_schema_enumeration_test(
             detail="An active API key is required to authenticate the authorized test request.",
         )
 
-    raw_target_base = site.demo_test_base_url or site.url
     try:
-        safe_base_url = ensure_safe_outbound_url(raw_target_base)
+        safe_base_url = resolve_site_target_base_url(site)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -479,10 +479,9 @@ async def reset_demo_site_attack_data(
 
     target_reset: Dict[str, Any] = {"attempted": False}
     active_key = service.get_active_key_for_site(site.id, site.tenant_id)
-    raw_target_base = site.demo_test_base_url or site.url
-    if active_key and raw_target_base:
+    if active_key and (site.demo_test_base_url or site.url or os.getenv("EMPLOYEE_PORTAL_URL")):
         try:
-            safe_base = ensure_safe_outbound_url(raw_target_base)
+            safe_base = resolve_site_target_base_url(site)
             ts = str(int(datetime.now(timezone.utc).timestamp()))
             nonce = secrets.token_urlsafe(16)
             sig = sign_authorized_test_request(

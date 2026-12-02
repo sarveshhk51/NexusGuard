@@ -19,7 +19,7 @@ from app.defense.service import DefenseService
 from app.detection.engine import DetectionEngine
 from app.detection.base import RawEvent
 from app.onboarding.service import OnboardingService, sign_authorized_test_request
-from app.onboarding.verification import ensure_safe_outbound_url
+from app.onboarding.verification import resolve_site_target_base_url
 from app.security_events.models import SecurityEvent
 from app.security_events.service import SecurityEventService
 from app.security_events.schemas import SecurityEventResponse
@@ -103,7 +103,7 @@ async def unblock_ip(
         active_key = onb.get_active_key_for_site(site.id, site.tenant_id) if site else None
         if site and active_key and (site.demo_test_base_url or site.url):
             try:
-                safe_base = ensure_safe_outbound_url(site.demo_test_base_url or site.url)
+                safe_base = resolve_site_target_base_url(site)
                 ts = str(int(datetime.now(timezone.utc).timestamp()))
                 nonce = secrets.token_urlsafe(16)
                 sig = sign_authorized_test_request(
@@ -223,7 +223,7 @@ async def contain_threat(
     verify_reason = "Target verification did not complete."
 
     try:
-        safe_base = ensure_safe_outbound_url(raw_target)
+        safe_base = resolve_site_target_base_url(site)
 
         def _headers() -> dict:
             ts = str(int(datetime.now(timezone.utc).timestamp()))

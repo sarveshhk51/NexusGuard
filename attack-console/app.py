@@ -65,7 +65,12 @@ console_state = ConsoleState()
 
 
 def _target_url() -> str:
-    return os.getenv("TARGET_PORTAL_URL", "http://127.0.0.1:4000").strip().rstrip("/")
+    configured = os.getenv("TARGET_PORTAL_URL", "").strip().rstrip("/")
+    if configured:
+        return configured
+    if os.getenv("VERCEL"):
+        return ""
+    return "http://127.0.0.1:4000"
 
 
 def _target_domain() -> str:
@@ -109,6 +114,29 @@ app = FastAPI(
 )
 
 
+class _ConsolePrefixMiddleware:
+    """Allow this service to run at '/' or under a mounted Vercel path prefix (e.g. '/attack-console')."""
+
+    def __init__(self, asgi_app, prefixes=("/attack-console", "/lab", "/console")):
+        self.asgi_app = asgi_app
+        custom = os.getenv("ATTACK_CONSOLE_BASE_PATH", "").strip().rstrip("/")
+        self.prefixes = tuple(dict.fromkeys(([custom] if custom else []) + list(prefixes)))
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path", "")
+            for prefix in self.prefixes:
+                if path == prefix or path.startswith(f"{prefix}/"):
+                    scope = dict(scope)
+                    scope["path"] = path[len(prefix):] or "/"
+                    scope["root_path"] = prefix
+                    break
+        await self.asgi_app(scope, receive, send)
+
+
+app.add_middleware(_ConsolePrefixMiddleware)
+
+
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 def console_home():
     return HTMLResponse(content=CONSOLE_HTML)
@@ -134,12 +162,16 @@ async def get_target_status(request: Request):
         "scenarios": FIXED_SCENARIO_CATALOG,
     }
 
-    if not secret:
+    if not secret or not target_url:
         return {
             **base_info,
             "target_ready": False,
             "supported_scenarios": [],
-            "reason": "Server signing credentials are not configured on the Attack Console.",
+            "reason": (
+                "TARGET_PORTAL_URL binding is not configured."
+                if not target_url
+                else "Server signing credentials are not configured on the Attack Console."
+            ),
         }
 
     try:
@@ -467,6 +499,10 @@ CONSOLE_HTML = """<!DOCTYPE html>
   </div>
 
   <script>
+    const CONSOLE_BASE = (() => {
+      const m = window.location.pathname.match(new RegExp('^/(attack-console|lab|console)(?=/|$)'));
+      return m ? m[0] : '';
+    })();
     let targetReady = false;
     let supportedIds = new Set();
     let scenarios = [];
@@ -492,7 +528,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
     }
 
     async function refreshTarget() {
-      const res = await fetch('/api/console/target-status');
+      const res = await fetch(`${CONSOLE_BASE}/api/console/target-status`);
       const data = await res.json();
       targetReady = Boolean(data.target_ready);
       supportedIds = new Set(data.supported_scenarios || []);
@@ -546,7 +582,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
     }
 
     async function newSession() {
-      const res = await fetch('/api/console/session/new', { method: 'POST' });
+      const res = await fetch(`${CONSOLE_BASE}/api/console/session/new`, { method: 'POST' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         appendLog([{ cls: 'log-err', text: `[error] Could not start lab session: ${data.detail || res.status}` }]);
@@ -560,7 +596,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
       const sc = scenarios.find(s => s.id === id);
       appendLog([{ cls: 'log-cmd', text: `$ ${sc ? sc.command_preview : id}` }]);
 
-      const res = await fetch(`/api/console/scenarios/${encodeURIComponent(id)}/run`, { method: 'POST' });
+      const res = await fetch(`${CONSOLE_BASE}/api/console/scenarios/${encodeURIComponent(id)}/run`, { method: 'POST' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         appendLog([{ cls: 'log-err', text: `[unavailable] ${data.detail || 'Target returned error HTTP ' + res.status}` }]);

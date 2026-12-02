@@ -51,6 +51,12 @@ _raw_origins = os.getenv(
     "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173",
 )
 _allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()]
+for _vercel_host_env in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+    _vh = os.getenv(_vercel_host_env, "").strip()
+    if _vh:
+        _origin = _vh if _vh.startswith("http") else f"https://{_vh}"
+        if _origin not in _allowed_origins:
+            _allowed_origins.append(_origin)
 
 app.add_middleware(
     CORSMiddleware,

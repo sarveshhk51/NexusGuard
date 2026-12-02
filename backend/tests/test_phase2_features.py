@@ -201,3 +201,23 @@ def test_reset_attack_data_preserves_ambiguous_records_and_rejects_prod(client, 
     remaining_events = db_session.query(SecurityEvent).filter(SecurityEvent.site_id == demo_id).all()
     assert len(remaining_events) == 1
     assert remaining_events[0].source_ip == "203.0.113.55"
+
+
+def test_vercel_service_binding_resolution(monkeypatch):
+    from types import SimpleNamespace
+    from app.onboarding.verification import resolve_site_target_base_url
+
+    demo_site = SimpleNamespace(
+        is_authorized_demo_lab=True,
+        demo_test_base_url=None,
+        url="https://example-demo.vercel.app",
+    )
+    monkeypatch.setenv("EMPLOYEE_PORTAL_URL", "https://employee-portal.internal.vercel.run/")
+    assert resolve_site_target_base_url(demo_site) == "https://employee-portal.internal.vercel.run"
+
+    prod_site = SimpleNamespace(
+        is_authorized_demo_lab=False,
+        demo_test_base_url=None,
+        url="http://127.0.0.1:4000",
+    )
+    assert resolve_site_target_base_url(prod_site) == "http://127.0.0.1:4000"

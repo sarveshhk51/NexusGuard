@@ -125,9 +125,10 @@ def test_attack_console_runs_allowlisted_scenarios_and_surfaces_containment(monk
     monkeypatch.setattr(console_mod.httpx, "AsyncClient", _MockTargetClient)
 
     with TestClient(console_mod.app) as client:
-        st = client.get("/api/console/target-status").json()
+        st = client.get("/attack-console/api/console/target-status").json()
         assert st["target_ready"] is True
         assert "critical_decoy_salary_access" in st["supported_scenarios"]
+        assert "LAB-ONLY SECURITY CONSOLE" in client.get("/attack-console/").text
 
         r1 = client.post("/api/console/scenarios/critical_decoy_salary_access/run")
         assert r1.status_code == 200

@@ -1,0 +1,93 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "nexusguard-backend": {
+      "root": "backend",
+      "framework": "fastapi",
+      "entrypoint": "app.main:app",
+      "buildCommand": "pip install -r requirements.txt",
+      "bindings": [
+        {
+          "type": "service",
+          "service": "employee-portal",
+          "format": "url",
+          "env": "EMPLOYEE_PORTAL_URL"
+        }
+      ]
+    },
+    "employee-portal": {
+      "root": "employee-portal",
+      "framework": "fastapi",
+      "entrypoint": "app:app",
+      "bindings": [
+        {
+          "type": "service",
+          "service": "nexusguard-backend",
+          "format": "url",
+          "env": "NEXUSGUARD_INGEST_URL"
+        }
+      ]
+    },
+    "attack-console": {
+      "root": "attack-console",
+      "framework": "fastapi",
+      "entrypoint": "app:app",
+      "bindings": [
+        {
+          "type": "service",
+          "service": "employee-portal",
+          "format": "url",
+          "env": "TARGET_PORTAL_URL"
+        }
+      ]
+    },
+    "frontend": {
+      "root": "frontend",
+      "framework": "vite"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": {
+        "service": "nexusguard-backend"
+      }
+    },
+    {
+      "source": "/ws/(.*)",
+      "destination": {
+        "service": "nexusguard-backend"
+      }
+    },
+    {
+      "source": "/demo/(.*)",
+      "destination": {
+        "service": "employee-portal"
+      }
+    },
+    {
+      "source": "/demo",
+      "destination": {
+        "service": "employee-portal"
+      }
+    },
+    {
+      "source": "/attack-console/(.*)",
+      "destination": {
+        "service": "attack-console"
+      }
+    },
+    {
+      "source": "/attack-console",
+      "destination": {
+        "service": "attack-console"
+      }
+    },
+    {
+      "source": "/(.*)",
+      "destination": {
+        "service": "frontend"
+      }
+    }
+  ]
+}

@@ -9,7 +9,12 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 
-METADATA_DB_URL = os.getenv("METADATA_DATABASE_URL", "sqlite:///nexusguard_metadata.db")
+_DEFAULT_SQLITE_URL = (
+    "sqlite:////tmp/nexusguard_metadata.db"
+    if os.getenv("VERCEL")
+    else "sqlite:///nexusguard_metadata.db"
+)
+METADATA_DB_URL = os.getenv("METADATA_DATABASE_URL", _DEFAULT_SQLITE_URL)
 metadata_engine = create_engine(
     METADATA_DB_URL,
     connect_args={"check_same_thread": False} if "sqlite" in METADATA_DB_URL else {},

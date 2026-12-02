@@ -164,6 +164,22 @@ def ensure_safe_outbound_url(raw_url: str) -> str:
     return origin_url
 
 
+def resolve_site_target_base_url(site) -> str:
+    """
+    Resolve the server-to-server base URL for a monitored site.
+    For authorized demo/lab sites without a custom demo_test_base_url, prefer Vercel's
+    runtime-injected service binding env (`EMPLOYEE_PORTAL_URL`) when available.
+    Otherwise validate the configured site URL with SSRF protections.
+    """
+    bound_portal = os.getenv("EMPLOYEE_PORTAL_URL", "").strip().rstrip("/")
+    if site.is_authorized_demo_lab and not site.demo_test_base_url and bound_portal:
+        parsed = urlparse(bound_portal)
+        if (parsed.scheme or "").lower() in ("http", "https") and parsed.netloc:
+            return bound_portal
+    raw_target = site.demo_test_base_url or site.url
+    return ensure_safe_outbound_url(raw_target)
+
+
 def verify_domain_challenge(site) -> Tuple[bool, str]:
     """Run domain verification for a MonitoredSite using its configured method."""
     if site.verification_method == "dns_txt":

@@ -90,13 +90,14 @@ def test_employee_portal_auth_separation_and_decoy_isolation(tmp_path, monkeypat
         assert jordan["base_salary_usd"] is None
         assert client.get("/api/portal/payroll").status_code == 403
 
-        # 4. HR Admin login sees all synthetic salaries + payroll runs
+        # 4. HR Admin login sees all synthetic salaries + payroll runs (also works under /demo prefix)
         hr_login = client.post(
-            "/api/portal/login",
+            "/demo/api/portal/login",
             json={"email": "hr.manager@northstar-demo.invalid", "password": "DemoHRPass!2026"},
         )
         assert hr_login.status_code == 200
-        hr_rows = client.get("/api/portal/employees").json()["items"]
+        assert "Northstar People Portal" in client.get("/demo/").text
+        hr_rows = client.get("/demo/api/portal/employees").json()["items"]
         assert all(r["base_salary_usd"] is not None for r in hr_rows)
         assert len(client.get("/api/portal/payroll").json()["items"]) == 3
 
