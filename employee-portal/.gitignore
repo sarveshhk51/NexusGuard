@@ -1,4 +1,9 @@
 *.db
+*.db-journal
+*.sqlite*
 .env
+.env.local
+.vercel/
+.venv/
 __pycache__/
 .pytest_cache/

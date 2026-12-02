@@ -8,14 +8,30 @@ import base64
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import os
 from pathlib import Path
 import secrets
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent
-REAL_DB_PATH = BASE_DIR / "employee_portal.db"
-AUTH_STATE_DB_PATH = BASE_DIR / "portal_state.db"
+
+
+def resolve_data_dir() -> Path:
+    explicit = os.getenv("PORTAL_DATA_DIR", "").strip()
+    if explicit:
+        path = Path(explicit)
+    elif os.getenv("VERCEL"):
+        path = Path("/tmp/nexusguard-employee-portal")
+    else:
+        path = BASE_DIR
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+DATA_DIR = resolve_data_dir()
+REAL_DB_PATH = DATA_DIR / "employee_portal.db"
+AUTH_STATE_DB_PATH = DATA_DIR / "portal_state.db"
 
 SCRYPT_N = 2**14
 SCRYPT_R = 8

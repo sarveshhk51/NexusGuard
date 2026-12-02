@@ -160,28 +160,35 @@ async def _background_heartbeat_loop() -> None:
                     backoff_seconds = min(600, max(60, portal_state.ng_client.schema_scan_interval_seconds))
 
 
-@asynccontextmanager
-async def lifespan(_: FastAPI):
+def _ensure_databases_initialized() -> None:
     init_real_employee_database(REAL_DB_PATH)
     init_portal_state_db(AUTH_STATE_DB_PATH)
-    real_meta = scan_real_database_metadata(sqlite_path=REAL_DB_PATH)
     if not DECOY_DB_PATH.exists():
+        real_meta = scan_real_database_metadata(sqlite_path=REAL_DB_PATH)
         build_isolated_decoy_database(real_metadata=real_meta, decoy_db_path=DECOY_DB_PATH)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    _ensure_databases_initialized()
 
     if portal_state.ng_client.is_configured():
         await portal_state.ng_client.send_heartbeat("ok")
         if portal_state.ng_client.schema_scan_authorized:
             await _sync_real_and_decoy_schemas(force=False)
 
-    hb_task = asyncio.create_task(_background_heartbeat_loop())
+    hb_task = None
+    if not os.getenv("VERCEL"):
+        hb_task = asyncio.create_task(_background_heartbeat_loop())
     try:
         yield
     finally:
-        hb_task.cancel()
-        try:
-            await hb_task
-        except asyncio.CancelledError:
-            pass
+        if hb_task is not None:
+            hb_task.cancel()
+            try:
+                await hb_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(
@@ -263,6 +270,7 @@ def portal_health():
 
 @app.post("/api/portal/login")
 def portal_login(payload: LoginRequest, request: Request, response: Response):
+    _ensure_databases_initialized()
     ip = _client_ip(request)
     user = authenticate_portal_user(payload.email, payload.password, state_path=AUTH_STATE_DB_PATH)
     if not user:
@@ -280,6 +288,7 @@ def portal_login(payload: LoginRequest, request: Request, response: Response):
         value=sess["session_token"],
         httponly=True,
         samesite="lax",
+        secure=(request.url.scheme == "https" or bool(os.getenv("VERCEL"))),
         path="/",
     )
     return {
@@ -356,6 +365,7 @@ def get_payroll_runs(request: Request):
 
 @app.get("/api/nexusguard/capabilities")
 def get_capabilities(request: Request):
+    _ensure_databases_initialized()
     _verify_hmac_headers(request)
     return {
         "ready": True,
@@ -370,6 +380,7 @@ def get_capabilities(request: Request):
 
 @app.post("/api/nexusguard/lab-session")
 def issue_lab_session(payload: LabSessionRequest, request: Request):
+    _ensure_databases_initialized()
     _verify_hmac_headers(request, payload.site_domain)
     ip = payload.source_ip or _client_ip(request)
     sess = create_portal_session(
@@ -572,6 +583,7 @@ async def _run_fixed_scenario(
 
 @app.post("/api/nexusguard/scenarios/execute")
 async def execute_scenario_endpoint(payload: ScenarioExecuteRequest, request: Request):
+    _ensure_databases_initialized()
     _verify_hmac_headers(request, payload.site_domain)
     ip = payload.source_ip or _client_ip(request)
     return await _run_fixed_scenario(

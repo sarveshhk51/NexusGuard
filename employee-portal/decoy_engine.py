@@ -10,12 +10,18 @@ Isolated Decoy Schema & Read-Only Metadata Introspection Engine.
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 from typing import Any, Dict, List, Optional
 
 BASE_DIR = Path(__file__).resolve().parent
-DECOY_DB_PATH = BASE_DIR / "employee_decoy.db"
+_DECOY_DIR = Path(
+    os.getenv("PORTAL_DATA_DIR", "").strip()
+    or ("/tmp/nexusguard-employee-portal" if os.getenv("VERCEL") else str(BASE_DIR))
+)
+_DECOY_DIR.mkdir(parents=True, exist_ok=True)
+DECOY_DB_PATH = _DECOY_DIR / "employee_decoy.db"
 
 
 def compute_schema_fingerprint(schemas: List[Dict[str, Any]]) -> str:

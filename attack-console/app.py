@@ -15,7 +15,7 @@ import secrets
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 import httpx
 import uvicorn
@@ -120,15 +120,16 @@ def console_health():
 
 
 @app.get("/api/console/target-status")
-async def get_target_status():
+async def get_target_status(request: Request):
     target_url = _target_url()
     domain = _target_domain()
     secret = _signing_secret()
+    active_sess = console_state.active_device_session_id or request.cookies.get("ng_lab_session")
 
     base_info = {
         "target_url": target_url,
         "target_domain": domain,
-        "device_session_id": console_state.active_device_session_id,
+        "device_session_id": active_sess,
         "source_ip": console_state.active_source_ip,
         "scenarios": FIXED_SCENARIO_CATALOG,
     }
@@ -171,7 +172,7 @@ async def get_target_status():
 
 
 @app.post("/api/console/session/new")
-async def request_new_lab_session():
+async def request_new_lab_session(request: Request, response: Response):
     """Explicitly acquire a fresh site-issued device_session_id from the target portal."""
     target_url = _target_url()
     domain = _target_domain()
@@ -194,6 +195,14 @@ async def request_new_lab_session():
             )
         body = resp.json()
         console_state.active_device_session_id = body["device_session_id"]
+        response.set_cookie(
+            key="ng_lab_session",
+            value=body["device_session_id"],
+            httponly=True,
+            samesite="lax",
+            secure=(request.url.scheme == "https" or bool(os.getenv("VERCEL"))),
+            path="/",
+        )
         return body
     except HTTPException:
         raise
@@ -202,16 +211,18 @@ async def request_new_lab_session():
 
 
 @app.post("/api/console/scenarios/{scenario_id}/run")
-async def run_predefined_scenario(scenario_id: str):
+async def run_predefined_scenario(scenario_id: str, request: Request, response: Response):
     if scenario_id not in ALLOWED_SCENARIO_IDS:
         raise HTTPException(status_code=400, detail="Only predefined allowlisted scenarios are permitted.")
 
     target_url = _target_url()
     domain = _target_domain()
 
+    active_sess = console_state.active_device_session_id or request.cookies.get("ng_lab_session")
     # Ensure we have a site-issued device_session_id for session revocation verification
-    if not console_state.active_device_session_id:
-        await request_new_lab_session()
+    if not active_sess:
+        created = await request_new_lab_session(request, response)
+        active_sess = created["device_session_id"]
 
     scenario_meta = next(s for s in FIXED_SCENARIO_CATALOG if s["id"] == scenario_id)
     started_at = datetime.now(timezone.utc).isoformat()
@@ -225,7 +236,7 @@ async def run_predefined_scenario(scenario_id: str):
                 json={
                     "scenario_id": scenario_id,
                     "site_domain": domain,
-                    "device_session_id": console_state.active_device_session_id,
+                    "device_session_id": active_sess,
                     "source_ip": console_state.active_source_ip,
                     "authorized_by": "security-lab-console",
                 },
@@ -247,7 +258,7 @@ async def run_predefined_scenario(scenario_id: str):
         "blocked": resp.status_code in (401, 403),
         "scenario": scenario_meta,
         "target_domain": domain,
-        "device_session_id": console_state.active_device_session_id,
+        "device_session_id": active_sess,
         "source_ip": console_state.active_source_ip,
         "response": body,
     }
