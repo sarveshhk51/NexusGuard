@@ -1,0 +1,327 @@
+"""Focused tests for the standalone Employee Portal, Decoy Engine, Containment Verification, and Scoped Reset."""
+
+import hashlib
+import hmac
+import importlib.util
+from pathlib import Path
+import sys
+import time
+
+from fastapi.testclient import TestClient
+
+PORTAL_DIR = Path(__file__).resolve().parent
+BACKEND_DIR = PORTAL_DIR.parent / "backend"
+for p in (PORTAL_DIR, BACKEND_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+from decoy_engine import build_isolated_decoy_database, scan_real_database_metadata
+from portal_db import init_portal_state_db, init_real_employee_database
+
+_spec = importlib.util.spec_from_file_location("employee_portal_app", PORTAL_DIR / "app.py")
+portal_app_mod = importlib.util.module_from_spec(_spec)
+assert _spec and _spec.loader
+_spec.loader.exec_module(portal_app_mod)
+
+
+def _sign(api_key: str, domain: str, nonce: str) -> dict:
+    secret = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+    ts = str(int(time.time()))
+    sig = hmac.new(secret.encode("utf-8"), f"{ts}.{nonce}.{domain}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return {
+        "X-NexusGuard-Test-Timestamp": ts,
+        "X-NexusGuard-Test-Nonce": nonce,
+        "X-NexusGuard-Test-Signature": sig,
+        "X-NexusGuard-Site-Domain": domain,
+    }
+
+
+def test_employee_portal_auth_separation_and_decoy_isolation(tmp_path, monkeypatch):
+    real_db = tmp_path / "emp_real.db"
+    decoy_db = tmp_path / "emp_decoy.db"
+    state_db = tmp_path / "emp_state.db"
+
+    monkeypatch.setattr(portal_app_mod, "REAL_DB_PATH", real_db)
+    monkeypatch.setattr(portal_app_mod, "DECOY_DB_PATH", decoy_db)
+    monkeypatch.setattr(portal_app_mod, "AUTH_STATE_DB_PATH", state_db)
+    monkeypatch.setenv("NEXUSGUARD_API_KEY", "ng_live_test_secret_123456")
+    monkeypatch.setenv("NEXUSGUARD_SITE_DOMAIN", "127.0.0.1")
+    monkeypatch.delenv("NEXUSGUARD_INGEST_URL", raising=False)
+
+    init_real_employee_database(real_db, force_recreate=True)
+    init_portal_state_db(state_db)
+    real_meta = scan_real_database_metadata(sqlite_path=real_db)
+    decoy_meta = build_isolated_decoy_database(real_metadata=real_meta, decoy_db_path=decoy_db)
+
+    assert {t["table_name"] for t in real_meta["schemas"][0]["tables"]} == {
+        "departments",
+        "employees",
+        "salaries",
+        "payroll_runs",
+    }
+    assert {t["table_name"] for t in decoy_meta["schemas"][0]["tables"]} == {
+        "departments",
+        "employees",
+        "salaries",
+        "payroll_runs",
+    }
+
+    with TestClient(portal_app_mod.app) as client:
+        # 1. Employee portal homepage contains zero attack/terminal/decoy controls
+        home_html = client.get("/").text.lower()
+        assert "northstar people portal" in home_html
+        for forbidden in ("attack console", "terminal", "decoy", "sql injection", "exploit"):
+            assert forbidden not in home_html
+
+        # 2. Protected employee & salary APIs reject unauthenticated callers
+        assert client.get("/api/portal/employees").status_code == 401
+        assert client.get("/api/portal/payroll").status_code == 401
+
+        # 3. Employee login sees ONLY their own salary, cannot view payroll runs
+        emp_login = client.post(
+            "/api/portal/login",
+            json={"email": "alex.chen@northstar-demo.invalid", "password": "DemoEmpPass!2026"},
+        )
+        assert emp_login.status_code == 200
+        emp_rows = client.get("/api/portal/employees").json()["items"]
+        alex = next(r for r in emp_rows if r["email"] == "alex.chen@northstar-demo.invalid")
+        jordan = next(r for r in emp_rows if r["email"] == "jordan.alvarez@northstar-demo.invalid")
+        assert alex["base_salary_usd"] == 210000
+        assert jordan["base_salary_usd"] is None
+        assert client.get("/api/portal/payroll").status_code == 403
+
+        # 4. HR Admin login sees all synthetic salaries + payroll runs
+        hr_login = client.post(
+            "/api/portal/login",
+            json={"email": "hr.manager@northstar-demo.invalid", "password": "DemoHRPass!2026"},
+        )
+        assert hr_login.status_code == 200
+        hr_rows = client.get("/api/portal/employees").json()["items"]
+        assert all(r["base_salary_usd"] is not None for r in hr_rows)
+        assert len(client.get("/api/portal/payroll").json()["items"]) == 3
+
+        # 5. Replay / unsigned scenario request rejected
+        assert (
+            client.post(
+                "/api/nexusguard/scenarios/execute",
+                json={"scenario_id": "low_discovery_probe", "site_domain": "127.0.0.1"},
+            ).status_code
+            == 401
+        )
+
+        # 6. Decoy scenario returns ONLY fabricated decoy records (never real employees!)
+        decoy_res = client.post(
+            "/api/nexusguard/scenarios/execute",
+            headers=_sign("ng_live_test_secret_123456", "127.0.0.1", "nonce-1"),
+            json={"scenario_id": "critical_decoy_salary_access", "site_domain": "127.0.0.1"},
+        )
+        assert decoy_res.status_code == 200
+        decoy_body = decoy_res.json()
+        assert decoy_body["is_decoy"] is True
+        assert decoy_body["records"]
+        serialized = str(decoy_body)
+        assert "Jordan Alvarez" not in serialized
+        assert "Alex Chen" not in serialized
+        assert "decoy-trap.invalid" in serialized
+
+        # 7. Arbitrary scenario ID rejected
+        bad_sc = client.post(
+            "/api/nexusguard/scenarios/execute",
+            headers=_sign("ng_live_test_secret_123456", "127.0.0.1", "nonce-2"),
+            json={"scenario_id": "arbitrary_drop_table", "site_domain": "127.0.0.1"},
+        )
+        assert bad_sc.status_code == 400
+
+
+def test_full_end_to_end_nexusguard_containment_and_reset(tmp_path, monkeypatch):
+    import httpx
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from app.auth.models import AuthBase
+    import app.onboarding.models  # noqa: F401
+    from app.auth.service import AuthService
+    from app.compat.database import get_db
+    from app.deception.models import DecoyDeployment as DeceptionBase
+    from app.defense import router as defense_router
+    from app.main import app as ng_app
+    from app.onboarding import router as onboarding_router
+    from app.onboarding.service import OnboardingService, ingest_rate_limiter
+    from app.schema_intelligence.models import Base as SchemaBase
+    from app.security_events.models import Base as SecurityBase
+
+    ingest_rate_limiter.reset()
+    eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    AuthBase.metadata.create_all(bind=eng)
+    SecurityBase.metadata.create_all(bind=eng)
+    SchemaBase.metadata.create_all(bind=eng)
+    DeceptionBase.metadata.create_all(bind=eng)
+    Session = sessionmaker(bind=eng)
+    db = Session()
+
+    ng_app.dependency_overrides[get_db] = lambda: db
+
+    try:
+        user = AuthService(db).provision_user(
+            email="phase2-verifier@nexusguard.local",
+            password="Phase2Password123!",
+            full_name="Phase 2 Verifier",
+            tenant_slug="phase2-tenant",
+            tenant_name="Phase 2 Tenant",
+        )
+        onb = OnboardingService(db)
+        site = onb.create_site(
+            tenant_id=user.tenant_id,
+            user_id=user.id,
+            name="Employee Portal Demo",
+            url="http://127.0.0.1:4000",
+            runtime="python-fastapi",
+        )
+        _, api_key = onb.issue_api_key(site, user_id=user.id)
+        onb.authorize_schema_scan(site, user_id=user.id, authorized=True, scan_interval_seconds=60)
+
+        real_db = tmp_path / "e2e_real.db"
+        decoy_db = tmp_path / "e2e_decoy.db"
+        state_db = tmp_path / "e2e_state.db"
+        monkeypatch.setattr(portal_app_mod, "REAL_DB_PATH", real_db)
+        monkeypatch.setattr(portal_app_mod, "DECOY_DB_PATH", decoy_db)
+        monkeypatch.setattr(portal_app_mod, "AUTH_STATE_DB_PATH", state_db)
+        monkeypatch.setenv("NEXUSGUARD_API_KEY", api_key)
+        monkeypatch.setenv("NEXUSGUARD_INGEST_URL", "http://127.0.0.1:8000")
+        monkeypatch.setenv("NEXUSGUARD_SITE_DOMAIN", "127.0.0.1")
+
+        # Route outbound httpx requests by destination port (8000 -> NexusGuard ASGI, 4000 -> Employee Portal ASGI)
+        ng_transport = httpx.ASGITransport(app=ng_app)
+        portal_transport = httpx.ASGITransport(app=portal_app_mod.app)
+        orig_async_client = httpx.AsyncClient
+
+        class _DispatchClient:
+            def __init__(self, *args, **kwargs):
+                self._args = args
+                self._kwargs = dict(kwargs)
+                self._ng = orig_async_client(*args, **{**self._kwargs, "transport": ng_transport})
+                self._portal = orig_async_client(*args, **{**self._kwargs, "transport": portal_transport})
+
+            async def __aenter__(self):
+                await self._ng.__aenter__()
+                await self._portal.__aenter__()
+                return self
+
+            async def __aexit__(self, *exc):
+                await self._ng.__aexit__(*exc)
+                await self._portal.__aexit__(*exc)
+
+            def _pick(self, url: str):
+                return self._portal if ":4000" in str(url) else self._ng
+
+            async def post(self, url, *args, **kwargs):
+                return await self._pick(url).post(url, *args, **kwargs)
+
+            async def get(self, url, *args, **kwargs):
+                return await self._pick(url).get(url, *args, **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", _DispatchClient)
+        monkeypatch.setattr(portal_app_mod.portal_state.ng_client, "last_real_fingerprint", None)
+        monkeypatch.setattr(portal_app_mod.portal_state.ng_client, "last_decoy_fingerprint", None)
+
+        with TestClient(portal_app_mod.app) as p_client, TestClient(ng_app) as ng_client:
+            assert (
+                ng_client.post(
+                    "/api/auth/login",
+                    json={"email": "phase2-verifier@nexusguard.local", "password": "Phase2Password123!"},
+                ).status_code
+                == 200
+            )
+
+            # 1. Both real and decoy schemas synced without any row data
+            schema_resp = ng_client.get(f"/api/sites/{site.id}/database-schema").json()
+            assert schema_resp["real_snapshot"] is not None
+            assert schema_resp["decoy_snapshot"] is not None
+            assert schema_resp["real_snapshot"]["schema_kind"] == "real"
+            assert schema_resp["decoy_snapshot"]["schema_kind"] == "decoy"
+            assert "Jordan Alvarez" not in str(schema_resp)
+
+            # 2. Issue lab session on portal and execute Critical Decoy Access scenario
+            sess_res = p_client.post(
+                "/api/nexusguard/lab-session",
+                headers=_sign(api_key, "127.0.0.1", "sess-nonce-1"),
+                json={"site_domain": "127.0.0.1", "source_ip": "198.51.100.77"},
+            )
+            assert sess_res.status_code == 200
+            device_session_id = sess_res.json()["device_session_id"]
+
+            sc_res = p_client.post(
+                "/api/nexusguard/scenarios/execute",
+                headers=_sign(api_key, "127.0.0.1", "sc-nonce-1"),
+                json={
+                    "scenario_id": "critical_decoy_salary_access",
+                    "site_domain": "127.0.0.1",
+                    "device_session_id": device_session_id,
+                    "source_ip": "198.51.100.77",
+                },
+            )
+            assert sc_res.status_code == 200
+            assert sc_res.json()["nexusguard_delivery"]["accepted"] is True
+
+            events_list = ng_client.get(f"/api/events?site_id={site.id}").json()["items"]
+            assert len(events_list) == 1
+            ev = events_list[0]
+            assert ev["event_type"] == "DECOY_ACCESS"
+            assert ev["severity"] == "CRITICAL"
+            assert ev["device_session_id"] == device_session_id
+            assert ev["source_ip"] == "198.51.100.77"
+
+            # 3. Contain threat -> enforces on portal & verifies follow-up rejection BEFORE confirming
+            contain_res = ng_client.post(
+                "/api/defense/contain-threat",
+                json={
+                    "site_id": site.id,
+                    "event_id": ev["id"],
+                    "source_ip": "198.51.100.77",
+                    "device_session_id": device_session_id,
+                },
+            )
+            assert contain_res.status_code == 200
+            c_body = contain_res.json()
+            assert c_body["containment_verified"] is True
+            assert c_body["session_revoked"] is True
+            assert c_body["containment_scope"] == "application_level"
+            assert "Threat contained" in c_body["message"]
+
+            # 4. Follow-up scenario execution with revoked session/blocked IP is rejected with 403!
+            followup = p_client.post(
+                "/api/nexusguard/scenarios/execute",
+                headers=_sign(api_key, "127.0.0.1", "sc-nonce-2"),
+                json={
+                    "scenario_id": "low_discovery_probe",
+                    "site_domain": "127.0.0.1",
+                    "device_session_id": device_session_id,
+                    "source_ip": "198.51.100.77",
+                },
+            )
+            assert followup.status_code == 403
+
+            # 5. Scoped attack-data reset clears test events/blocks/sessions while preserving real employee records & schemas
+            reset_res = ng_client.post(
+                f"/api/sites/{site.id}/reset-attack-data",
+                json={"confirm_domain": "127.0.0.1"},
+            )
+            assert reset_res.status_code == 200
+            assert reset_res.json()["nexusguard_reset"]["deleted_events"] == 1
+            assert reset_res.json()["nexusguard_reset"]["deleted_test_blocks"] == 1
+            assert ng_client.get(f"/api/events?site_id={site.id}").json()["total"] == 0
+            assert ng_client.get(f"/api/sites/{site.id}/database-schema").json()["real_snapshot"] is not None
+
+            # Real employee records untouched!
+            assert (
+                p_client.post(
+                    "/api/portal/login",
+                    json={"email": "hr.manager@northstar-demo.invalid", "password": "DemoHRPass!2026"},
+                ).status_code
+                == 200
+            )
+            assert len(p_client.get("/api/portal/employees").json()["items"]) == 4
+    finally:
+        ng_app.dependency_overrides.clear()
+        db.close()

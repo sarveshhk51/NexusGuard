@@ -1,0 +1,900 @@
+"""
+Northstar Employee & Compensation Portal — Standalone Deployment Target 1.
+
+Presents the normal authorized employee directory and payroll portal UI with
+synthetic demo records and zero attack controls, hacking copy, or terminal UI.
+Runs server-side NexusGuard telemetry, read-only schema introspection, isolated
+decoy database routing, and authenticated scenario/containment endpoints.
+"""
+
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import os
+import time
+from typing import Any, Dict, List, Optional
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+import uvicorn
+
+from decoy_engine import (
+    DECOY_DB_PATH,
+    build_isolated_decoy_database,
+    introspect_decoy_metadata,
+    query_decoy_salary_records,
+    scan_real_database_metadata,
+)
+from nexusguard_client import EmployeePortalNexusGuardClient
+from portal_db import (
+    AUTH_STATE_DB_PATH,
+    REAL_DB_PATH,
+    authenticate_portal_user,
+    create_portal_session,
+    enforce_containment,
+    get_real_readonly_conn,
+    increment_decoy_counter,
+    init_portal_state_db,
+    init_real_employee_database,
+    list_authorized_employees,
+    reset_attack_state_only,
+    unblock_source_ip,
+    validate_session_or_device,
+)
+
+load_dotenv()
+
+FIXED_SCENARIOS: Dict[str, Dict[str, str]] = {
+    "low_discovery_probe": {
+        "severity": "LOW",
+        "title": "Controlled API Discovery Probe",
+        "event_type": "SUSPICIOUS_QUERY",
+    },
+    "high_repeated_schema_access": {
+        "severity": "HIGH",
+        "title": "Repeated Unauthorized Schema-Metadata Enumeration",
+        "event_type": "SCHEMA_ENUMERATION",
+    },
+    "critical_decoy_salary_access": {
+        "severity": "CRITICAL",
+        "title": "Confirmed Decoy Compensation Table Access",
+        "event_type": "DECOY_ACCESS",
+    },
+    "critical_schema_enumeration": {
+        "severity": "CRITICAL",
+        "title": "Critical Read-Only Schema Enumeration",
+        "event_type": "SCHEMA_ENUMERATION",
+    },
+}
+
+
+class PortalState:
+    def __init__(self) -> None:
+        self.ng_client = EmployeePortalNexusGuardClient()
+        self.seen_nonces: Dict[str, float] = {}
+
+
+portal_state = PortalState()
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    if request.client and request.client.host:
+        return request.client.host
+    return "127.0.0.1"
+
+
+def _verify_hmac_headers(request: Request, target_domain: Optional[str] = None) -> None:
+    ts = request.headers.get("x-nexusguard-test-timestamp", "")
+    nonce = request.headers.get("x-nexusguard-test-nonce", "")
+    sig = request.headers.get("x-nexusguard-test-signature", "")
+    domain = target_domain or request.headers.get("x-nexusguard-site-domain", "")
+
+    if not portal_state.ng_client.verify_signed_request(
+        timestamp=ts, nonce=nonce, signature=sig, domain=domain
+    ):
+        raise HTTPException(status_code=401, detail="Invalid or expired signed request.")
+
+    # Reject replayed nonces within 120s window
+    now = time.time()
+    portal_state.seen_nonces = {
+        k: exp for k, exp in portal_state.seen_nonces.items() if exp > now
+    }
+    if nonce in portal_state.seen_nonces:
+        raise HTTPException(status_code=401, detail="Replay nonce rejected.")
+    portal_state.seen_nonces[nonce] = now + 120.0
+
+
+async def _sync_real_and_decoy_schemas(*, force: bool = False) -> Dict[str, Any]:
+    """
+    Introspect real schema metadata using a short-lived read-only connection,
+    build/refresh the physically isolated decoy DB with fabricated records,
+    and push metadata-only snapshots (real + decoy) to NexusGuard.
+    """
+    try:
+        real_meta = scan_real_database_metadata(
+            sqlite_path=REAL_DB_PATH,
+            database_url=os.getenv("PORTAL_READONLY_DATABASE_URL") or None,
+        )
+    except Exception as exc:
+        await portal_state.ng_client.report_schema_scan_failure(str(exc))
+        return {"ok": False, "error": str(exc)}
+
+    decoy_meta = build_isolated_decoy_database(
+        real_metadata=real_meta,
+        decoy_db_path=DECOY_DB_PATH,
+    )
+
+    real_res: Dict[str, Any] = {"ok": True, "changed": False}
+    decoy_res: Dict[str, Any] = {"ok": True, "changed": False}
+
+    if force or real_meta["schema_fingerprint"] != portal_state.ng_client.last_real_fingerprint:
+        real_res = await portal_state.ng_client.report_schema_snapshot(real_meta, schema_kind="real")
+
+    if force or decoy_meta["schema_fingerprint"] != portal_state.ng_client.last_decoy_fingerprint:
+        decoy_res = await portal_state.ng_client.report_schema_snapshot(decoy_meta, schema_kind="decoy")
+
+    return {
+        "ok": bool(real_res.get("ok") and decoy_res.get("ok")),
+        "real": real_res,
+        "decoy": decoy_res,
+    }
+
+
+async def _background_heartbeat_loop() -> None:
+    backoff_seconds = 0
+    while True:
+        await asyncio.sleep(45)
+        if portal_state.ng_client.is_configured():
+            await portal_state.ng_client.send_heartbeat("ok")
+            if portal_state.ng_client.schema_scan_authorized:
+                if backoff_seconds > 0:
+                    backoff_seconds = max(0, backoff_seconds - 45)
+                    continue
+                res = await _sync_real_and_decoy_schemas(force=False)
+                if not res.get("ok"):
+                    backoff_seconds = min(600, max(60, portal_state.ng_client.schema_scan_interval_seconds))
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_real_employee_database(REAL_DB_PATH)
+    init_portal_state_db(AUTH_STATE_DB_PATH)
+    real_meta = scan_real_database_metadata(sqlite_path=REAL_DB_PATH)
+    if not DECOY_DB_PATH.exists():
+        build_isolated_decoy_database(real_metadata=real_meta, decoy_db_path=DECOY_DB_PATH)
+
+    if portal_state.ng_client.is_configured():
+        await portal_state.ng_client.send_heartbeat("ok")
+        if portal_state.ng_client.schema_scan_authorized:
+            await _sync_real_and_decoy_schemas(force=False)
+
+    hb_task = asyncio.create_task(_background_heartbeat_loop())
+    try:
+        yield
+    finally:
+        hb_task.cancel()
+        try:
+            await hb_task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(
+    title="Northstar Employee & Compensation Portal",
+    description="Authorized employee directory and compensation portal (synthetic demo data).",
+    version="2.0.0",
+    lifespan=lifespan,
+)
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class LabSessionRequest(BaseModel):
+    site_domain: str
+    source_ip: Optional[str] = None
+    label: str = "security-lab-console"
+
+
+class ScenarioExecuteRequest(BaseModel):
+    scenario_id: str
+    site_domain: str
+    device_session_id: Optional[str] = None
+    source_ip: Optional[str] = None
+    authorized_by: str = "security-lab-console"
+
+
+class ContainmentEnforceRequest(BaseModel):
+    site_domain: str
+    source_ip: Optional[str] = None
+    device_session_id: Optional[str] = None
+    reason: str = "NexusGuard verified containment"
+
+
+class ContainmentVerifyRequest(BaseModel):
+    site_domain: str
+    source_ip: Optional[str] = None
+    device_session_id: Optional[str] = None
+
+
+class UnblockRequest(BaseModel):
+    site_domain: str
+    ip_address: str
+
+
+class ResetAttackDataRequest(BaseModel):
+    site_domain: str
+
+
+def _require_portal_session(request: Request) -> Dict[str, Any]:
+    token = request.cookies.get("portal_session")
+    ip = _client_ip(request)
+    valid, reason, sess = validate_session_or_device(
+        session_token=token,
+        source_ip=ip,
+        state_path=AUTH_STATE_DB_PATH,
+    )
+    if not valid or not sess:
+        status_code = 403 if "blocked" in reason.lower() or "revoked" in reason.lower() else 401
+        raise HTTPException(status_code=status_code, detail=reason)
+    return sess
+
+
+# ---------------------------------------------------------------------------
+# Normal Authorized Employee Portal Flows (zero attack/testing UI or copy)
+# ---------------------------------------------------------------------------
+
+@app.get("/", response_class=HTMLResponse, include_in_schema=False)
+def portal_home():
+    return HTMLResponse(content=EMPLOYEE_PORTAL_HTML)
+
+
+@app.get("/health")
+def portal_health():
+    return {"status": "ok", "service": "Northstar Employee Portal"}
+
+
+@app.post("/api/portal/login")
+def portal_login(payload: LoginRequest, request: Request, response: Response):
+    ip = _client_ip(request)
+    user = authenticate_portal_user(payload.email, payload.password, state_path=AUTH_STATE_DB_PATH)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    sess = create_portal_session(
+        user_email=user["email"],
+        role=user["role"],
+        source_ip=ip,
+        is_lab_session=False,
+        state_path=AUTH_STATE_DB_PATH,
+    )
+    response.set_cookie(
+        key="portal_session",
+        value=sess["session_token"],
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return {
+        "user": user,
+        "device_session_id": sess["device_session_id"],
+    }
+
+
+@app.post("/api/portal/logout")
+def portal_logout(response: Response):
+    response.delete_cookie("portal_session", path="/")
+    return {"status": "signed_out"}
+
+
+@app.get("/api/portal/me")
+def portal_me(request: Request):
+    sess = _require_portal_session(request)
+    return {
+        "email": sess["user_email"],
+        "role": sess["role"],
+        "device_session_id": sess["device_session_id"],
+    }
+
+
+@app.get("/api/portal/employees")
+def get_employees(request: Request):
+    sess = _require_portal_session(request)
+    records = list_authorized_employees(
+        viewer_role=sess["role"],
+        viewer_email=sess["user_email"],
+        db_path=REAL_DB_PATH,
+    )
+    return {"items": records, "viewer_role": sess["role"]}
+
+
+@app.get("/api/portal/departments")
+def get_departments(request: Request):
+    _require_portal_session(request)
+    conn = get_real_readonly_conn(REAL_DB_PATH)
+    try:
+        rows = conn.execute(
+            "SELECT id, code, name, cost_center, location FROM departments ORDER BY id"
+        ).fetchall()
+        return {"items": [dict(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+@app.get("/api/portal/payroll")
+def get_payroll_runs(request: Request):
+    sess = _require_portal_session(request)
+    if sess["role"] != "hr_admin":
+        raise HTTPException(status_code=403, detail="HR Administrator role required for department payroll summaries.")
+    conn = get_real_readonly_conn(REAL_DB_PATH)
+    try:
+        rows = conn.execute(
+            """
+            SELECT p.id, d.code AS department_code, d.name AS department_name,
+                   p.period_label, p.total_disbursed_usd, e.full_name AS approved_by, p.status
+            FROM payroll_runs p
+            JOIN departments d ON d.id = p.department_id
+            JOIN employees e ON e.id = p.approved_by_employee_id
+            ORDER BY p.id
+            """
+        ).fetchall()
+        return {"items": [dict(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Authenticated NexusGuard & Security-Lab Console Endpoints (Server-to-Server)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/nexusguard/capabilities")
+def get_capabilities(request: Request):
+    _verify_hmac_headers(request)
+    return {
+        "ready": True,
+        "site_domain": portal_state.ng_client.site_domain or "127.0.0.1",
+        "scenarios": [
+            {"id": sid, **meta} for sid, meta in FIXED_SCENARIOS.items()
+        ],
+        "containment_supported": True,
+        "decoy_engine_ready": DECOY_DB_PATH.exists(),
+    }
+
+
+@app.post("/api/nexusguard/lab-session")
+def issue_lab_session(payload: LabSessionRequest, request: Request):
+    _verify_hmac_headers(request, payload.site_domain)
+    ip = payload.source_ip or _client_ip(request)
+    sess = create_portal_session(
+        user_email=f"{payload.label}@lab-session.invalid",
+        role="lab_operator",
+        source_ip=ip,
+        is_lab_session=True,
+        state_path=AUTH_STATE_DB_PATH,
+    )
+    return {
+        "device_session_id": sess["device_session_id"],
+        "source_ip": ip,
+        "created_at": sess["created_at"],
+    }
+
+
+async def _run_fixed_scenario(
+    *,
+    scenario_id: str,
+    site_domain: str,
+    source_ip: str,
+    device_session_id: Optional[str],
+    authorized_by: str,
+) -> Dict[str, Any]:
+    if scenario_id not in FIXED_SCENARIOS:
+        raise HTTPException(status_code=400, detail=f"Scenario '{scenario_id}' is not in the fixed allowlist.")
+
+    # Enforce active IP / session containment before processing any test scenario
+    if device_session_id:
+        valid, reason, _ = validate_session_or_device(
+            device_session_id=device_session_id,
+            source_ip=source_ip,
+            state_path=AUTH_STATE_DB_PATH,
+        )
+        if not valid:
+            raise HTTPException(status_code=403, detail=reason)
+    else:
+        # Even without a session, blocklisted IP is still denied
+        from portal_db import get_state_conn
+        conn = get_state_conn(AUTH_STATE_DB_PATH)
+        try:
+            blk = conn.execute(
+                "SELECT reason FROM portal_blocked_ips WHERE ip_address = ?", (source_ip,)
+            ).fetchone()
+            if blk:
+                raise HTTPException(status_code=403, detail=f"Application block active for IP {source_ip}: {blk['reason']}")
+        finally:
+            conn.close()
+
+    await _sync_real_and_decoy_schemas(force=False)
+
+    if scenario_id == "low_discovery_probe":
+        ng_res = await portal_state.ng_client.report_security_event(
+            event_type="SUSPICIOUS_QUERY",
+            severity="LOW",
+            source_ip=source_ip,
+            http_method="GET",
+            request_path="/api/nexusguard/scenarios/low_discovery_probe",
+            status_code=200,
+            schema_name="main",
+            table_name="departments",
+            device_session_id=device_session_id,
+            detection_reason=f"[AUTHORIZED LAB SCENARIO: LOW] Controlled route & catalog discovery initiated by {authorized_by}.",
+            payload_snippet="GET /api/portal/departments (metadata discovery simulation)",
+            metadata={
+                "is_authorized_test": True,
+                "attack_generated": True,
+                "scenario_id": scenario_id,
+                "schema_kind": "real",
+            },
+        )
+        return {
+            "status": "executed",
+            "scenario_id": scenario_id,
+            "severity": "LOW",
+            "authorized_test": True,
+            "device_session_id": device_session_id,
+            "source_ip": source_ip,
+            "result_kind": "metadata_discovery",
+            "metadata": {"tables": ["departments", "employees", "salaries", "payroll_runs"]},
+            "nexusguard_delivery": ng_res,
+        }
+
+    if scenario_id == "high_repeated_schema_access":
+        real_meta = scan_real_database_metadata(sqlite_path=REAL_DB_PATH)
+        tables = [t["table_name"] for s in real_meta["schemas"] for t in s["tables"]]
+        ng_res = await portal_state.ng_client.report_security_event(
+            event_type="SCHEMA_ENUMERATION",
+            severity="HIGH",
+            source_ip=source_ip,
+            http_method="POST",
+            request_path="/api/nexusguard/scenarios/high_repeated_schema_access",
+            status_code=403,
+            schema_name="main",
+            table_name="employees",
+            device_session_id=device_session_id,
+            detection_reason=f"[AUTHORIZED LAB SCENARIO: HIGH] Repeated unauthorized schema-metadata inspection burst (3 probes in 2s) on {site_domain}.",
+            payload_snippet="SELECT name FROM sqlite_master WHERE type='table' [BURST x3 - metadata only]",
+            metadata={
+                "is_authorized_test": True,
+                "attack_generated": True,
+                "scenario_id": scenario_id,
+                "schema_kind": "real",
+            },
+        )
+        return {
+            "status": "executed",
+            "scenario_id": scenario_id,
+            "severity": "HIGH",
+            "authorized_test": True,
+            "device_session_id": device_session_id,
+            "source_ip": source_ip,
+            "result_kind": "schema_metadata_only",
+            "metadata": {
+                "engine": real_meta["engine"],
+                "tables_probed": tables,
+                "rows_returned": 0,
+            },
+            "nexusguard_delivery": ng_res,
+        }
+
+    if scenario_id == "critical_decoy_salary_access":
+        # Routed strictly to isolated employee_decoy.db — real employee_portal.db is NOT queried!
+        decoy_rows = query_decoy_salary_records(decoy_db_path=DECOY_DB_PATH)
+        counter = increment_decoy_counter(state_path=AUTH_STATE_DB_PATH)
+        ng_res = await portal_state.ng_client.report_security_event(
+            event_type="DECOY_ACCESS",
+            severity="CRITICAL",
+            source_ip=source_ip,
+            http_method="POST",
+            request_path="/api/nexusguard/scenarios/critical_decoy_salary_access",
+            status_code=200,
+            schema_name="nexusguard_decoy",
+            table_name="salaries",
+            device_session_id=device_session_id,
+            detection_reason=f"[AUTHORIZED LAB SCENARIO: CRITICAL][DECOY] Unauthorized salary lookup routed to isolated decoy DB (interaction #{counter}).",
+            payload_snippet="SELECT employee_code, base_salary_usd FROM salaries -- ROUTED TO ISOLATED DECOY DB",
+            metadata={
+                "is_authorized_test": True,
+                "attack_generated": True,
+                "is_decoy": True,
+                "scenario_id": scenario_id,
+                "schema_kind": "decoy",
+                "decoy_interaction_count": counter,
+            },
+        )
+        return {
+            "status": "executed",
+            "scenario_id": scenario_id,
+            "severity": "CRITICAL",
+            "authorized_test": True,
+            "is_decoy": True,
+            "device_session_id": device_session_id,
+            "source_ip": source_ip,
+            "result_kind": "fabricated_decoy_records",
+            "decoy_notice": "FABRICATED DECOY DATA ONLY — zero real employee or salary records accessed.",
+            "records": decoy_rows,
+            "nexusguard_delivery": ng_res,
+        }
+
+    # critical_schema_enumeration -> schema metadata ONLY (zero rows)
+    real_meta = scan_real_database_metadata(sqlite_path=REAL_DB_PATH)
+    tables = [t["table_name"] for s in real_meta["schemas"] for t in s["tables"]]
+    ng_res = await portal_state.ng_client.report_security_event(
+        event_type="SCHEMA_ENUMERATION",
+        severity="CRITICAL",
+        source_ip=source_ip,
+        http_method="POST",
+        request_path="/api/nexusguard/scenarios/critical_schema_enumeration",
+        status_code=200,
+        schema_name="main",
+        table_name="salaries",
+        device_session_id=device_session_id,
+        detection_reason=f"[AUTHORIZED LAB SCENARIO: CRITICAL] System-catalog schema enumeration triggered against {site_domain} (metadata only).",
+        payload_snippet="SELECT name, sql FROM sqlite_master WHERE type='table' (metadata-only authorized test)",
+        metadata={
+            "is_authorized_test": True,
+            "attack_generated": True,
+            "scenario_id": scenario_id,
+            "schema_kind": "real",
+            "tables_discovered_count": len(tables),
+        },
+    )
+    return {
+        "status": "executed",
+        "scenario_id": scenario_id,
+        "severity": "CRITICAL",
+        "authorized_test": True,
+        "engine": real_meta["engine"],
+        "tables_inspected": tables,
+        "schemas": real_meta["schemas"],
+        "affected_schema": "main",
+        "affected_table": "salaries",
+        "device_session_id": device_session_id,
+        "source_ip": source_ip,
+        "result_kind": "schema_metadata_only",
+        "nexusguard_delivery": ng_res,
+    }
+
+
+@app.post("/api/nexusguard/scenarios/execute")
+async def execute_scenario_endpoint(payload: ScenarioExecuteRequest, request: Request):
+    _verify_hmac_headers(request, payload.site_domain)
+    ip = payload.source_ip or _client_ip(request)
+    return await _run_fixed_scenario(
+        scenario_id=payload.scenario_id,
+        site_domain=payload.site_domain,
+        source_ip=ip,
+        device_session_id=payload.device_session_id,
+        authorized_by=payload.authorized_by,
+    )
+
+
+@app.post("/api/nexusguard/test/schema-enumeration")
+async def legacy_phase1_schema_enum_endpoint(request: Request):
+    """Phase 1 compatibility endpoint delegating to critical_schema_enumeration."""
+    _verify_hmac_headers(request)
+    body = await request.json() if await request.body() else {}
+    return await _run_fixed_scenario(
+        scenario_id="critical_schema_enumeration",
+        site_domain=body.get("site_domain") or request.headers.get("x-nexusguard-site-domain", ""),
+        source_ip=_client_ip(request),
+        device_session_id=body.get("device_session_id"),
+        authorized_by=body.get("authorized_by", "workspace-admin"),
+    )
+
+
+@app.post("/api/nexusguard/containment/enforce")
+def enforce_target_containment(payload: ContainmentEnforceRequest, request: Request):
+    _verify_hmac_headers(request, payload.site_domain)
+    return enforce_containment(
+        source_ip=payload.source_ip,
+        device_session_id=payload.device_session_id,
+        reason=payload.reason,
+        is_test_block=True,
+        state_path=AUTH_STATE_DB_PATH,
+    )
+
+
+@app.post("/api/nexusguard/containment/verify")
+def verify_target_containment(payload: ContainmentVerifyRequest, request: Request):
+    _verify_hmac_headers(request, payload.site_domain)
+    # Probe whether the revoked session or blocked IP would still be rejected by portal auth guard
+    valid, reason, _ = validate_session_or_device(
+        device_session_id=payload.device_session_id,
+        source_ip=payload.source_ip,
+        state_path=AUTH_STATE_DB_PATH,
+    )
+    followup_rejected = not valid
+    return {
+        "verified": followup_rejected,
+        "followup_rejected": followup_rejected,
+        "reason": reason,
+        "scope": "application_level",
+    }
+
+
+@app.post("/api/nexusguard/containment/unblock")
+def unblock_target_ip(payload: UnblockRequest, request: Request):
+    _verify_hmac_headers(request, payload.site_domain)
+    removed = unblock_source_ip(payload.ip_address, state_path=AUTH_STATE_DB_PATH)
+    return {"unblocked": removed, "ip_address": payload.ip_address}
+
+
+@app.post("/api/nexusguard/reset-attack-data")
+def reset_target_attack_data(payload: ResetAttackDataRequest, request: Request):
+    _verify_hmac_headers(request, payload.site_domain)
+    summary = reset_attack_state_only(state_path=AUTH_STATE_DB_PATH)
+    return {
+        "status": "reset",
+        "site_domain": payload.site_domain,
+        **summary,
+        "preserved_employee_database": True,
+    }
+
+
+EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Northstar Employee &amp; Compensation Portal</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #f4f6f9;
+      color: #0f172a;
+      line-height: 1.5;
+    }
+    header {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 3px solid #2563eb;
+    }
+    .brand { font-weight: 700; font-size: 1.05rem; letter-spacing: -0.01em; }
+    .sub { font-size: 0.78rem; color: #94a3b8; }
+    .container { max-width: 1020px; margin: 28px auto; padding: 0 20px; }
+    .card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 12px;
+      padding: 24px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+      margin-bottom: 20px;
+    }
+    h1, h2 { margin: 0 0 8px; font-weight: 600; }
+    h2 { font-size: 1.05rem; color: #0f172a; }
+    label { display: block; font-size: 0.82rem; font-weight: 500; color: #334155; margin-bottom: 4px; }
+    input {
+      width: 100%;
+      padding: 9px 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      font-size: 0.9rem;
+      margin-bottom: 12px;
+    }
+    button {
+      background: #2563eb;
+      color: #ffffff;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 16px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #e2e8f0;
+      color: #0f172a;
+    }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.87rem; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #e2e8f0; }
+    th { background: #f8fafc; color: #475569; font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      background: #dbeafe;
+      color: #1e40af;
+    }
+    .muted { color: #64748b; font-size: 0.84rem; }
+    .error { color: #b91c1c; font-size: 0.85rem; margin-top: 8px; }
+    .hidden { display: none; }
+    .row-between { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="brand">Northstar People Portal</div>
+      <div class="sub">Internal Employee Directory &amp; Compensation System (Synthetic Demo Dataset)</div>
+    </div>
+    <div id="sessionControls" class="hidden">
+      <span id="viewerBadge" class="badge"></span>
+      <button type="button" class="secondary" onclick="signOut()">Sign out</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="loginView" class="card" style="max-width: 440px; margin: 40px auto;">
+      <h2>Sign in to Employee Portal</h2>
+      <p class="muted">Authorized employees and HR administrators may view directory and approved compensation data.</p>
+      <form onsubmit="handleLogin(event)">
+        <label for="email">Work Email</label>
+        <input id="email" type="email" value="hr.manager@northstar-demo.invalid" required />
+        <label for="password">Password</label>
+        <input id="password" type="password" value="DemoHRPass!2026" required />
+        <button type="submit">Sign in</button>
+        <div id="loginError" class="error"></div>
+      </form>
+      <p class="muted" style="margin-top: 14px;">
+        Demo accounts: <code>hr.manager@northstar-demo.invalid</code> (HR Admin) or <code>alex.chen@northstar-demo.invalid</code> (Employee).
+      </p>
+    </section>
+
+    <section id="portalView" class="hidden">
+      <div class="card">
+        <div class="row-between">
+          <div>
+            <h2>Employee Directory &amp; Compensation</h2>
+            <p class="muted" id="scopeNote"></p>
+          </div>
+          <button type="button" onclick="loadPortalData()">Refresh directory</button>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Code</th>
+              <th>Name</th>
+              <th>Title</th>
+              <th>Department</th>
+              <th>Pay Grade</th>
+              <th>Base Salary</th>
+              <th>Bonus</th>
+            </tr>
+          </thead>
+          <tbody id="employeesBody"></tbody>
+        </table>
+      </div>
+
+      <div id="payrollCard" class="card hidden">
+        <h2>Department Payroll Runs</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Period</th>
+              <th>Department</th>
+              <th>Total Disbursed</th>
+              <th>Approved By</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="payrollBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    function fmtMoney(v) {
+      if (v === null || v === undefined) return 'Restricted';
+      return '$' + Number(v).toLocaleString();
+    }
+
+    async function handleLogin(e) {
+      e.preventDefault();
+      document.getElementById('loginError').textContent = '';
+      const email = document.getElementById('email').value;
+      const password = document.getElementById('password').value;
+      const res = await fetch('/api/portal/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        document.getElementById('loginError').textContent = err.detail || 'Authentication failed.';
+        return;
+      }
+      await loadPortalData();
+    }
+
+    async function loadPortalData() {
+      const meRes = await fetch('/api/portal/me');
+      if (!meRes.ok) {
+        document.getElementById('loginView').classList.remove('hidden');
+        document.getElementById('portalView').classList.add('hidden');
+        document.getElementById('sessionControls').classList.add('hidden');
+        return;
+      }
+      const me = await meRes.json();
+      document.getElementById('loginView').classList.add('hidden');
+      document.getElementById('portalView').classList.remove('hidden');
+      document.getElementById('sessionControls').classList.remove('hidden');
+      document.getElementById('viewerBadge').textContent = `${me.email} (${me.role})`;
+      document.getElementById('scopeNote').textContent =
+        me.role === 'hr_admin'
+          ? 'HR Administrator scope: full directory and authorized synthetic compensation view.'
+          : 'Employee scope: directory view with restricted visibility to your own compensation only.';
+
+      const empRes = await fetch('/api/portal/employees');
+      const empData = await empRes.json();
+      const tbody = document.getElementById('employeesBody');
+      tbody.innerHTML = '';
+      for (const item of (empData.items || [])) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${item.employee_code}</td>
+          <td><strong>${item.full_name}</strong><br><span class="muted">${item.email}</span></td>
+          <td>${item.title}</td>
+          <td>${item.department_name} (${item.department_code})</td>
+          <td>${item.pay_grade || 'Restricted'}</td>
+          <td>${fmtMoney(item.base_salary_usd)}</td>
+          <td>${fmtMoney(item.bonus_usd)}</td>
+        `;
+        tbody.appendChild(tr);
+      }
+
+      const payrollCard = document.getElementById('payrollCard');
+      if (me.role === 'hr_admin') {
+        const payRes = await fetch('/api/portal/payroll');
+        if (payRes.ok) {
+          const payData = await payRes.json();
+          const pBody = document.getElementById('payrollBody');
+          pBody.innerHTML = '';
+          for (const run of (payData.items || [])) {
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+              <td>${run.period_label}</td>
+              <td>${run.department_name}</td>
+              <td>${fmtMoney(run.total_disbursed_usd)}</td>
+              <td>${run.approved_by}</td>
+              <td><span class="badge">${run.status}</span></td>
+            `;
+            pBody.appendChild(tr);
+          }
+          payrollCard.classList.remove('hidden');
+        }
+      } else {
+        payrollCard.classList.add('hidden');
+      }
+    }
+
+    async function signOut() {
+      await fetch('/api/portal/logout', { method: 'POST' });
+      await loadPortalData();
+    }
+
+    loadPortalData();
+  </script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    host = os.getenv("EMPLOYEE_PORTAL_HOST", "127.0.0.1")
+    port = int(os.getenv("EMPLOYEE_PORTAL_PORT", "4000"))
+    uvicorn.run(app, host=host, port=port)

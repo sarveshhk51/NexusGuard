@@ -1,0 +1,198 @@
+"""
+Authentication, session lifecycle, and controlled user provisioning service.
+"""
+
+from datetime import datetime, timedelta, timezone
+from typing import Optional, Tuple
+from sqlalchemy.orm import Session
+
+from app.auth.models import Tenant, TenantTarget, User, UserSession
+from app.auth.security import (
+    DUMMY_PASSWORD_HASH,
+    SESSION_TTL_MINUTES,
+    generate_session_token,
+    hash_password,
+    hash_session_token,
+    verify_password,
+)
+
+
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+class AuthService:
+    def __init__(self, db: Session):
+        self.db = db
+
+    def authenticate(
+        self,
+        email: str,
+        password: str,
+        user_agent: Optional[str] = None,
+        ip_address: Optional[str] = None,
+    ) -> Optional[Tuple[User, str, UserSession]]:
+        """
+        Verify credentials and issue a new server-backed session.
+        Always evaluates password hashing even for unknown emails to avoid timing leaks.
+        """
+        normalized_email = (email or "").strip().lower()
+        user = self.db.query(User).filter(User.email == normalized_email).first()
+
+        if not user:
+            verify_password(password or "", DUMMY_PASSWORD_HASH)
+            return None
+
+        if not verify_password(password or "", user.password_hash) or not user.is_active:
+            return None
+
+        now = datetime.now(timezone.utc)
+        raw_token = generate_session_token()
+        token_hash = hash_session_token(raw_token)
+        expires_at = now + timedelta(minutes=SESSION_TTL_MINUTES)
+
+        session = UserSession(
+            user_id=user.id,
+            tenant_id=user.tenant_id,
+            token_hash=token_hash,
+            created_at=now,
+            expires_at=expires_at,
+            user_agent=(user_agent or "")[:255] or None,
+            ip_address=(ip_address or "")[:64] or None,
+        )
+        user.last_login_at = now
+        self.db.add(session)
+        self.db.commit()
+        self.db.refresh(user)
+        self.db.refresh(session)
+        return user, raw_token, session
+
+    def validate_session(self, raw_token: str) -> Optional[Tuple[User, UserSession]]:
+        """Validate an opaque session token against active, unexpired sessions."""
+        if not raw_token:
+            return None
+        token_hash = hash_session_token(raw_token)
+        session = (
+            self.db.query(UserSession)
+            .filter(
+                UserSession.token_hash == token_hash,
+                UserSession.revoked_at.is_(None),
+            )
+            .first()
+        )
+        if not session:
+            return None
+
+        now = datetime.now(timezone.utc)
+        if _as_utc(session.expires_at) <= now:
+            return None
+
+        user = (
+            self.db.query(User)
+            .filter(User.id == session.user_id, User.is_active == True)
+            .first()
+        )
+        if not user:
+            return None
+
+        return user, session
+
+    def revoke_session(self, raw_token: str) -> bool:
+        """Invalidate an active session on logout."""
+        if not raw_token:
+            return False
+        token_hash = hash_session_token(raw_token)
+        session = (
+            self.db.query(UserSession)
+            .filter(
+                UserSession.token_hash == token_hash,
+                UserSession.revoked_at.is_(None),
+            )
+            .first()
+        )
+        if not session:
+            return False
+
+        session.revoked_at = datetime.now(timezone.utc)
+        self.db.commit()
+        return True
+
+    def get_or_create_tenant(self, slug: str, name: str) -> Tenant:
+        normalized_slug = slug.strip().lower()
+        tenant = self.db.query(Tenant).filter(Tenant.slug == normalized_slug).first()
+        if tenant:
+            return tenant
+        tenant = Tenant(slug=normalized_slug, name=name.strip() or normalized_slug)
+        self.db.add(tenant)
+        self.db.commit()
+        self.db.refresh(tenant)
+        return tenant
+
+    def provision_user(
+        self,
+        *,
+        email: str,
+        password: str,
+        full_name: str,
+        tenant_slug: str = "default",
+        tenant_name: str = "NexusGuard Primary",
+        role: str = "admin",
+        update_password: bool = False,
+    ) -> User:
+        """
+        Controlled server-side user provisioning (CLI / bootstrap only).
+        Never exposed as a public registration endpoint.
+        """
+        normalized_email = email.strip().lower()
+        if not normalized_email or "@" not in normalized_email:
+            raise ValueError("A valid email address is required.")
+
+        tenant = self.get_or_create_tenant(slug=tenant_slug, name=tenant_name)
+        existing = self.db.query(User).filter(User.email == normalized_email).first()
+        if existing:
+            if not update_password:
+                raise ValueError(f"User '{normalized_email}' already exists.")
+            existing.password_hash = hash_password(password)
+            existing.full_name = full_name.strip() or existing.full_name
+            existing.role = role
+            existing.is_active = True
+            self.db.commit()
+            self.db.refresh(existing)
+            return existing
+
+        user = User(
+            tenant_id=tenant.id,
+            email=normalized_email,
+            full_name=full_name.strip() or normalized_email.split("@")[0],
+            password_hash=hash_password(password),
+            role=role,
+            is_active=True,
+        )
+        self.db.add(user)
+        self.db.commit()
+        self.db.refresh(user)
+        return user
+
+
+def assert_target_access(
+    db: Session,
+    *,
+    target_id: int,
+    tenant_id: int,
+    claim_if_unowned: bool = False,
+) -> None:
+    """
+    Ensure the authenticated tenant is authorized to access the given target_id.
+    If the target is owned by a different tenant, raises PermissionError.
+    """
+    mapping = db.query(TenantTarget).filter(TenantTarget.target_id == target_id).first()
+    if mapping:
+        if mapping.tenant_id != tenant_id:
+            raise PermissionError("Target belongs to a different tenant.")
+        return
+
+    if claim_if_unowned:
+        db.add(TenantTarget(target_id=target_id, tenant_id=tenant_id))
+        db.commit()
