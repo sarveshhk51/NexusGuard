@@ -32,6 +32,22 @@ engine = metadata_engine
 SessionLocal = MetadataSessionLocal
 
 
+def get_sqlite_decoy_db_path() -> str:
+    """Return a writable SQLite decoy DB path for both local dev and Vercel /tmp."""
+    custom = os.getenv("NEXUSGUARD_DECOY_DB_PATH", "").strip()
+    if custom:
+        return custom
+    return "/tmp/nexusguard_decoy.db" if os.getenv("VERCEL") else "nexusguard_decoy.db"
+
+
+def get_sqlite_target_demo_path() -> str:
+    """Return a writable SQLite demo target DB path for both local dev and Vercel /tmp."""
+    custom = os.getenv("NEXUSGUARD_TARGET_DEMO_DB_PATH", "").strip()
+    if custom:
+        return custom
+    return "/tmp/target_demo.db" if os.getenv("VERCEL") else "target_demo.db"
+
+
 class DatabaseAdapterCompat:
     """Compatibility shim providing target database engines."""
 
@@ -41,11 +57,13 @@ class DatabaseAdapterCompat:
         if "sqlite" in connection_url.lower():
             from sqlalchemy import event
 
+            decoy_db_path = get_sqlite_decoy_db_path()
+
             @event.listens_for(self._engine, "connect")
             def _auto_attach_decoy(dbapi_conn, _):
                 try:
                     cur = dbapi_conn.cursor()
-                    cur.execute("ATTACH DATABASE 'nexusguard_decoy.db' AS nexusguard_decoy;")
+                    cur.execute(f"ATTACH DATABASE '{decoy_db_path}' AS nexusguard_decoy;")
                     cur.close()
                 except Exception:
                     pass
@@ -68,6 +86,9 @@ class DatabaseAdapterCompat:
 def _ensure_schema_migrations(eng: Engine) -> None:
     """Safely add tenant_id and website telemetry columns to existing SQLite/SQL tables."""
     inspector = inspect(eng)
+    is_postgres = eng.dialect.name == "postgresql"
+    dt_type = "TIMESTAMP" if is_postgres else "DATETIME"
+    bool_false = "FALSE" if is_postgres else "0"
     tables_needing_tenant = [
         "nexusguard_security_events",
         "nexusguard_alerts",
@@ -93,19 +114,19 @@ def _ensure_schema_migrations(eng: Engine) -> None:
         "site_id": "INTEGER",
         "device_session_id": "VARCHAR(128)",
         "containment_scope": "VARCHAR(32) NOT NULL DEFAULT 'application_level'",
-        "containment_verified": "BOOLEAN NOT NULL DEFAULT 0",
-        "session_revoked": "BOOLEAN NOT NULL DEFAULT 0",
+        "containment_verified": f"BOOLEAN NOT NULL DEFAULT {bool_false}",
+        "session_revoked": f"BOOLEAN NOT NULL DEFAULT {bool_false}",
         "verification_note": "VARCHAR(255)",
-        "is_attack_test_block": "BOOLEAN NOT NULL DEFAULT 0",
+        "is_attack_test_block": f"BOOLEAN NOT NULL DEFAULT {bool_false}",
     }
     site_extra_columns = {
-        "schema_scan_authorized": "BOOLEAN NOT NULL DEFAULT 0",
-        "schema_scan_authorized_at": "DATETIME",
+        "schema_scan_authorized": f"BOOLEAN NOT NULL DEFAULT {bool_false}",
+        "schema_scan_authorized_at": dt_type,
         "schema_scan_interval_seconds": "INTEGER NOT NULL DEFAULT 300",
-        "last_schema_scan_at": "DATETIME",
+        "last_schema_scan_at": dt_type,
         "last_schema_fingerprint": "VARCHAR(64)",
         "last_schema_error": "VARCHAR(512)",
-        "is_authorized_demo_lab": "BOOLEAN NOT NULL DEFAULT 0",
+        "is_authorized_demo_lab": f"BOOLEAN NOT NULL DEFAULT {bool_false}",
         "demo_test_base_url": "VARCHAR(512)",
     }
     with eng.begin() as conn:

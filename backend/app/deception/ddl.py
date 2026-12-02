@@ -6,6 +6,7 @@ Synthesizes isolated, safe DDL statements for PostgreSQL and MySQL decoy deploym
 import logging
 import re
 from pydantic import BaseModel, Field
+from app.compat.database_adapter import get_sqlite_decoy_db_path
 from app.deception.constants import DECOY_SCHEMA_NAME
 from app.schema_intelligence.normalization import FullSchemaSnapshot, TableMetadata
 
@@ -241,7 +242,8 @@ class DDLGenerator:
         plan = DDLPlan(engine="sqlite", decoy_schema=DECOY_SCHEMA_NAME)
 
         # 1. Attach database (acts as schema in SQLite)
-        plan.schema_statements.append(f"ATTACH DATABASE 'nexusguard_decoy.db' AS {DECOY_SCHEMA_NAME};")
+        decoy_db_path = get_sqlite_decoy_db_path()
+        plan.schema_statements.append(f"ATTACH DATABASE '{decoy_db_path}' AS {DECOY_SCHEMA_NAME};")
 
         # 2. Tables in topological insertion order
         for table_key in insertion_order:

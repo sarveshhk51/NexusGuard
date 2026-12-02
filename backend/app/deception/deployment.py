@@ -8,6 +8,7 @@ import logging
 from typing import Any
 from sqlalchemy import MetaData, Table, insert, text
 from sqlalchemy.engine import Engine
+from app.compat.database_adapter import get_sqlite_decoy_db_path
 from app.deception.constants import DECOY_SCHEMA_NAME, DeploymentStatus, VerificationStatus
 from app.deception.ddl import DDLPlan
 from app.deception.verification import DecoyVerificationService, VerificationResult
@@ -56,13 +57,14 @@ class DecoyDeploymentService:
         is_mysql = "mysql" in target_engine.dialect.name.lower()
         is_sqlite = "sqlite" in target_engine.dialect.name.lower()
 
+        decoy_db_path = get_sqlite_decoy_db_path()
         if is_sqlite:
             from sqlalchemy import event
             @event.listens_for(target_engine, "connect")
             def _auto_attach(dbapi_conn, _):
                 try:
                     cur = dbapi_conn.cursor()
-                    cur.execute(f"ATTACH DATABASE 'nexusguard_decoy.db' AS {DECOY_SCHEMA_NAME};")
+                    cur.execute(f"ATTACH DATABASE '{decoy_db_path}' AS {DECOY_SCHEMA_NAME};")
                     cur.close()
                 except Exception:
                     pass
@@ -71,7 +73,7 @@ class DecoyDeploymentService:
             with target_engine.begin() as conn:
                 if is_sqlite:
                     try:
-                        conn.execute(text(f"ATTACH DATABASE 'nexusguard_decoy.db' AS {DECOY_SCHEMA_NAME};"))
+                        conn.execute(text(f"ATTACH DATABASE '{decoy_db_path}' AS {DECOY_SCHEMA_NAME};"))
                     except Exception:
                         pass
                 # 1. Execute schema creation statements
@@ -156,9 +158,10 @@ class DecoyDeploymentService:
                         conn.execute(text(f"DETACH DATABASE {DECOY_SCHEMA_NAME};"))
                     except Exception:
                         pass
-                    if os.path.exists("nexusguard_decoy.db"):
+                    decoy_db_path = get_sqlite_decoy_db_path()
+                    if os.path.exists(decoy_db_path):
                         try:
-                            os.remove("nexusguard_decoy.db")
+                            os.remove(decoy_db_path)
                         except Exception:
                             pass
                 else:

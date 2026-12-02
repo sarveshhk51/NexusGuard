@@ -8,7 +8,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from app.auth.dependencies import get_current_user, require_target_access
 from app.auth.models import User
-from app.compat.database_adapter import DatabaseAdapterCompat, get_metadata_db
+from app.compat.database_adapter import (
+    DatabaseAdapterCompat,
+    get_metadata_db,
+    get_sqlite_target_demo_path,
+)
 from app.compat.seed_demo import ensure_demo_target_db
 from app.schema_intelligence.graph import ReactFlowGraph, SchemaGraphService
 from app.schema_intelligence.normalization import FullSchemaSnapshot
@@ -28,7 +32,7 @@ def get_target_adapter(target_id: int) -> DatabaseAdapterCompat:
             url = os.getenv("MYSQL_TARGET_URL")
         else:
             ensure_demo_target_db()
-            url = os.getenv("DEFAULT_TARGET_URL", "sqlite:///target_demo.db")
+            url = os.getenv("DEFAULT_TARGET_URL", f"sqlite:///{get_sqlite_target_demo_path()}")
     return DatabaseAdapterCompat(url)
 
 

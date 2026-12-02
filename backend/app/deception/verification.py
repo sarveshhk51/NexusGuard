@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
+from app.compat.database_adapter import get_sqlite_decoy_db_path
 from app.deception.constants import DECOY_SCHEMA_NAME, VerificationStatus
 from app.schema_intelligence.normalization import FullSchemaSnapshot
 
@@ -56,9 +57,10 @@ class DecoyVerificationService:
         is_sqlite = "sqlite" in target_engine.dialect.name.lower()
 
         if is_sqlite:
+            decoy_db_path = get_sqlite_decoy_db_path()
             try:
                 with target_engine.connect() as conn:
-                    conn.execute(text(f"ATTACH DATABASE 'nexusguard_decoy.db' AS {DECOY_SCHEMA_NAME};"))
+                    conn.execute(text(f"ATTACH DATABASE '{decoy_db_path}' AS {DECOY_SCHEMA_NAME};"))
             except Exception:
                 pass
             inspector = inspect(target_engine)

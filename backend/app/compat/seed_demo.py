@@ -22,12 +22,15 @@ from sqlalchemy import (
     func,
 )
 
-DEMO_DB_PATH = "target_demo.db"
+from app.compat.database_adapter import get_sqlite_target_demo_path
+
+DEMO_DB_PATH = get_sqlite_target_demo_path()
 
 
 def ensure_demo_target_db():
     """Creates target_demo.db with enterprise tables if it does not exist."""
-    engine = create_engine(f"sqlite:///{DEMO_DB_PATH}", connect_args={"check_same_thread": False})
+    db_path = get_sqlite_target_demo_path()
+    engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
     metadata = MetaData()
 
     customers = Table(
