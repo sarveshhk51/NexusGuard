@@ -5,6 +5,7 @@ Does NOT seed demo telemetry on normal startup.
 """
 
 import os
+import threading
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
@@ -14,7 +15,12 @@ _DEFAULT_SQLITE_URL = (
     if os.getenv("VERCEL")
     else "sqlite:///nexusguard_metadata.db"
 )
-METADATA_DB_URL = os.getenv("METADATA_DATABASE_URL", _DEFAULT_SQLITE_URL)
+_raw_db_url = os.getenv("METADATA_DATABASE_URL", _DEFAULT_SQLITE_URL).strip()
+if _raw_db_url.startswith("postgres://"):
+    _raw_db_url = "postgresql://" + _raw_db_url[len("postgres://"):]
+METADATA_DB_URL = _raw_db_url
+_init_lock = threading.Lock()
+_default_db_initialized = False
 metadata_engine = create_engine(
     METADATA_DB_URL,
     connect_args={"check_same_thread": False} if "sqlite" in METADATA_DB_URL else {},
@@ -147,30 +153,46 @@ def _ensure_schema_migrations(eng: Engine) -> None:
 
 def init_metadata_db(target_engine=None):
     """Initializes all metadata database tables without seeding demo events."""
-    from app.auth.models import AuthBase, Tenant
-    import app.onboarding.models  # noqa: F401
-    from app.schema_intelligence.models import Base as SchemaBase
-    from app.deception.models import DecoyDeployment as DeceptionBase
-    from app.security_events.models import Base as SecurityBase
-    from app.defense.models import BlockedIP  # noqa: F401
+    global _default_db_initialized
+    if target_engine is None and _default_db_initialized:
+        return
 
-    eng = target_engine or metadata_engine
-    AuthBase.metadata.create_all(bind=eng)
-    SchemaBase.metadata.create_all(bind=eng)
-    DeceptionBase.metadata.create_all(bind=eng)
-    SecurityBase.metadata.create_all(bind=eng)
-    _ensure_schema_migrations(eng)
+    with _init_lock:
+        if target_engine is None and _default_db_initialized:
+            return
 
-    try:
-        session = sessionmaker(bind=eng)()
+        from app.auth.models import AuthBase, Tenant
+        import app.onboarding.models  # noqa: F401
+        from app.schema_intelligence.models import Base as SchemaBase
+        from app.deception.models import DecoyDeployment as DeceptionBase
+        from app.security_events.models import Base as SecurityBase
+        from app.defense.models import BlockedIP  # noqa: F401
+
+        eng = target_engine or metadata_engine
+        AuthBase.metadata.create_all(bind=eng)
+        SchemaBase.metadata.create_all(bind=eng)
+        DeceptionBase.metadata.create_all(bind=eng)
+        SecurityBase.metadata.create_all(bind=eng)
+        _ensure_schema_migrations(eng)
+
         try:
-            if session.query(Tenant).count() == 0:
-                session.add(Tenant(slug="default", name="NexusGuard Primary"))
-                session.commit()
-        finally:
-            session.close()
-    except Exception:
-        pass
+            session = sessionmaker(bind=eng)()
+            try:
+                if session.query(Tenant).count() == 0:
+                    session.add(Tenant(slug="default", name="NexusGuard Primary"))
+                    session.commit()
+            finally:
+                session.close()
+        except Exception:
+            pass
+
+        if target_engine is None:
+            try:
+                from app.auth.provision import bootstrap_admin_from_env
+                bootstrap_admin_from_env()
+            except Exception:
+                pass
+            _default_db_initialized = True
 
 
 init_db = init_metadata_db

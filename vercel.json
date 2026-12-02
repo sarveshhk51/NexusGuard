@@ -4,8 +4,7 @@
     "nexusguard-backend": {
       "root": "backend",
       "framework": "fastapi",
-      "entrypoint": "app.main:app",
-      "buildCommand": "pip install -r requirements.txt"
+      "entrypoint": "app.main:app"
     },
     "employee-portal": {
       "root": "employee-portal",

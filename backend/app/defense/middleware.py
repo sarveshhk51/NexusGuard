@@ -7,7 +7,7 @@ If an attacker IP has been blocked, immediately drops/rejects the connection wit
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
-from app.compat.database import get_db, SessionLocal
+from app.compat.database import get_db, init_metadata_db, SessionLocal
 from app.defense.service import DefenseService
 
 # Endpoints that are always accessible even when under containment
@@ -42,7 +42,8 @@ class IPContainmentMiddleware(BaseHTTPMiddleware):
         else:
             client_ip = "127.0.0.1"
 
-        # Check against blocked IPs in database
+        # Check against blocked IPs in database (ensure cold-start initialization first)
+        init_metadata_db()
         db = SessionLocal()
         try:
             defense = DefenseService(db)
