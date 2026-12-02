@@ -6,7 +6,7 @@ All routes require a valid authenticated user session and enforce tenant ownersh
 from datetime import datetime, timezone
 import os
 import secrets
-from typing import Optional
+from typing import Any, Dict, Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, status
 import httpx
 from pydantic import BaseModel, Field

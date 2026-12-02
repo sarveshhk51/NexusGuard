@@ -4,6 +4,7 @@ NexusGuard Person 3 — Monitoring, Detection, Events & Real-Time Alerting.
 """
 
 from datetime import datetime, timezone
+from typing import Optional
 import uuid
 import enum
 

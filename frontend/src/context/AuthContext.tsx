@@ -87,12 +87,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (res.status === 401 || res.status === 422) {
         throw new Error('Invalid email or password.');
       }
+      if (res.status >= 500) {
+        throw new Error(`Authentication service unavailable (HTTP ${res.status}). Please try again later.`);
+      }
       const isJson = (res.headers.get('content-type') || '').includes('application/json');
       if (!isJson) {
-        throw new Error(`Authentication backend unavailable (HTTP ${res.status}). Ensure nexusguard-backend is deployed.`);
+        throw new Error(`Authentication backend unavailable (HTTP ${res.status}).`);
       }
       const errBody = await res.json().catch(() => ({}));
-      throw new Error(errBody?.detail || `Sign in failed (HTTP ${res.status}). Please try again.`);
+      const detail = typeof errBody?.detail === 'string' ? errBody.detail : '';
+      throw new Error(detail || `Sign in failed (HTTP ${res.status}). Please try again.`);
     }
 
     const data = await res.json();
