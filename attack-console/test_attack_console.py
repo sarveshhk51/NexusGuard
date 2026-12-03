@@ -1,4 +1,4 @@
-"""Focused tests for the standalone Security-Lab Attack Console."""
+"""Tests for independent BLACKSHELL Attack Console, NexusGuard /api/lab/* routing, decoy isolation, and instant blocking."""
 
 import importlib.util
 from pathlib import Path
@@ -6,10 +6,17 @@ import sys
 
 from fastapi.testclient import TestClient
 import httpx
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 CONSOLE_DIR = Path(__file__).resolve().parent
-if str(CONSOLE_DIR) not in sys.path:
-    sys.path.insert(0, str(CONSOLE_DIR))
+ROOT_DIR = CONSOLE_DIR.parent
+PORTAL_DIR = ROOT_DIR / "employee-portal"
+BACKEND_DIR = ROOT_DIR / "backend"
+for p in (CONSOLE_DIR, PORTAL_DIR, BACKEND_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
 
 _spec = importlib.util.spec_from_file_location("attack_console_app", CONSOLE_DIR / "app.py")
 console_mod = importlib.util.module_from_spec(_spec)
@@ -17,10 +24,13 @@ assert _spec and _spec.loader
 _spec.loader.exec_module(console_mod)
 
 
-def test_attack_console_no_secrets_and_target_not_ready_when_unavailable(monkeypatch):
+def test_attack_console_hacker_ui_no_db_scope_and_prompt_on_refresh(monkeypatch):
     monkeypatch.setenv("NEXUSGUARD_API_KEY", "ng_live_secret_must_never_leak")
-    monkeypatch.setenv("TARGET_PORTAL_URL", "http://127.0.0.1:49999")
+    monkeypatch.setenv("NEXUSGUARD_BACKEND_URL", "http://127.0.0.1:49998")
+    monkeypatch.setenv("TARGET_PORTAL_URL", "http://127.0.0.1:4000")
     monkeypatch.setenv("TARGET_SITE_DOMAIN", "127.0.0.1")
+    console_mod.console_state.active_target_url = None
+    console_mod.console_state.active_device_session_id = None
 
     class _DownClient:
         def __init__(self, *args, **kwargs):
@@ -42,99 +52,181 @@ def test_attack_console_no_secrets_and_target_not_ready_when_unavailable(monkeyp
 
     with TestClient(console_mod.app) as client:
         html = client.get("/").text
-        assert "LAB-ONLY SECURITY CONSOLE" in html
+        assert "BLACKSHELL // EXPLOIT TERMINAL" in html
+        assert "SET TARGET WEBSITE LINK" in html
+        assert "bootConsoleOnRefresh();" in html
+        # Must NOT disclose DB scope, decoy database, or NexusGuard authorization banners to the attacker UI
+        lower_html = html.lower()
+        assert "nexusguard" not in lower_html
+        assert "decoy" not in lower_html
+        assert "db scope" not in lower_html
+        assert "authorized demo" not in lower_html
         assert "ng_live_secret_must_never_leak" not in html
-        assert "Arbitrary SQL" not in html
 
         status = client.get("/api/console/target-status").json()
-        assert status["target_ready"] is False
-        assert status["supported_scenarios"] == []
+        assert status["requires_target_prompt"] is True
         assert "ng_live_secret_must_never_leak" not in str(status)
 
-        # Running a scenario while target is down fails honestly with 503 (never fabricates telemetry)
-        run_res = client.post("/api/console/scenarios/critical_decoy_salary_access/run")
-        assert run_res.status_code == 503
-
-        # Arbitrary non-allowlisted scenario rejected with 400
-        bad_res = client.post("/api/console/scenarios/rm_rf_shell/run")
-        assert bad_res.status_code == 400
+        assert client.post("/api/console/connect", json={"target_url": "http://127.0.0.1:4000"}).status_code == 503
+        assert client.post("/api/console/scenarios/critical_decoy_salary_access/run").status_code == 503
+        assert client.post("/api/console/scenarios/rm_rf_shell/run").status_code == 400
 
 
-def test_attack_console_runs_allowlisted_scenarios_and_surfaces_containment(monkeypatch):
-    monkeypatch.setenv("NEXUSGUARD_API_KEY", "ng_live_secret_console_test")
-    monkeypatch.setenv("TARGET_PORTAL_URL", "http://127.0.0.1:4000")
-    monkeypatch.setenv("TARGET_SITE_DOMAIN", "127.0.0.1")
-    console_mod.console_state.active_device_session_id = None
+def test_end_to_end_stealth_decoy_only_queries_and_immediate_block(tmp_path, monkeypatch):
+    from app.auth.models import AuthBase
+    from app.auth.service import AuthService
+    from app.compat.database import get_db
+    from app.deception.models import DecoyDeployment as DeceptionBase
+    from app.main import app as ng_app
+    from app.onboarding.service import OnboardingService, ingest_rate_limiter
+    from app.schema_intelligence.models import Base as SchemaBase
+    from app.security_events.models import Base as SecurityBase
+    from decoy_engine import build_isolated_decoy_database, scan_real_database_metadata
+    from portal_db import init_portal_state_db, init_real_employee_database
 
-    class _FakeResp:
-        def __init__(self, status_code: int, payload: dict):
-            self.status_code = status_code
-            self._payload = payload
-            self.content = b"{}"
+    p_spec = importlib.util.spec_from_file_location("emp_portal_lab_test", PORTAL_DIR / "app.py")
+    portal_mod = importlib.util.module_from_spec(p_spec)
+    assert p_spec and p_spec.loader
+    p_spec.loader.exec_module(portal_mod)
 
-        def json(self):
-            return self._payload
+    ingest_rate_limiter.reset()
+    eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    AuthBase.metadata.create_all(bind=eng)
+    SecurityBase.metadata.create_all(bind=eng)
+    SchemaBase.metadata.create_all(bind=eng)
+    DeceptionBase.metadata.create_all(bind=eng)
+    Session = sessionmaker(bind=eng)
+    db = Session()
+    ng_app.dependency_overrides[get_db] = lambda: db
 
-    class _MockTargetClient:
-        call_count = 0
+    try:
+        user = AuthService(db).provision_user(
+            email="lab-e2e@nexusguard.local",
+            password="LabPassword!2026",
+            full_name="SOC Admin",
+            tenant_slug="lab-e2e-tenant",
+            tenant_name="Lab E2E Tenant",
+        )
+        onb = OnboardingService(db)
+        site = onb.create_site(
+            tenant_id=user.tenant_id,
+            user_id=user.id,
+            name="employee",
+            url="http://127.0.0.1:4000",
+            runtime="python-fastapi",
+        )
+        _, api_key = onb.issue_api_key(site, user_id=user.id)
+        onb.authorize_schema_scan(site, user_id=user.id, authorized=True, scan_interval_seconds=60)
 
-        def __init__(self, *args, **kwargs):
-            pass
+        real_db = tmp_path / "lab_real.db"
+        decoy_db = tmp_path / "lab_decoy.db"
+        state_db = tmp_path / "lab_state.db"
+        monkeypatch.setattr(portal_mod, "REAL_DB_PATH", real_db)
+        monkeypatch.setattr(portal_mod, "DECOY_DB_PATH", decoy_db)
+        monkeypatch.setattr(portal_mod, "AUTH_STATE_DB_PATH", state_db)
+        init_real_employee_database(real_db, force_recreate=True)
+        init_portal_state_db(state_db)
+        real_meta = scan_real_database_metadata(sqlite_path=real_db)
+        build_isolated_decoy_database(real_metadata=real_meta, decoy_db_path=decoy_db)
 
-        async def __aenter__(self):
-            return self
+        monkeypatch.setenv("NEXUSGUARD_API_KEY", api_key)
+        monkeypatch.setenv("NEXUSGUARD_INGEST_URL", "http://127.0.0.1:8000")
+        monkeypatch.setenv("NEXUSGUARD_BACKEND_URL", "http://127.0.0.1:8000")
+        monkeypatch.setenv("NEXUSGUARD_SITE_DOMAIN", "127.0.0.1")
+        monkeypatch.setenv("TARGET_PORTAL_URL", "http://127.0.0.1:4000")
+        monkeypatch.setenv("TARGET_SITE_DOMAIN", "127.0.0.1")
+        console_mod.console_state.active_target_url = None
+        console_mod.console_state.active_device_session_id = None
 
-        async def __aexit__(self, *args):
-            return False
+        ng_transport = httpx.ASGITransport(app=ng_app)
+        portal_transport = httpx.ASGITransport(app=portal_mod.app)
+        orig_async_client = httpx.AsyncClient
 
-        async def get(self, url, headers=None):
-            assert headers and "X-NexusGuard-Test-Signature" in headers
-            return _FakeResp(
-                200,
-                {
-                    "ready": True,
-                    "decoy_engine_ready": True,
-                    "scenarios": [
-                        {"id": "low_discovery_probe", "severity": "LOW"},
-                        {"id": "high_repeated_schema_access", "severity": "HIGH"},
-                        {"id": "critical_decoy_salary_access", "severity": "CRITICAL"},
-                        {"id": "critical_schema_enumeration", "severity": "CRITICAL"},
-                    ],
+        class _RouteClient:
+            def __init__(self, *args, **kwargs):
+                self._ng = orig_async_client(*args, **{**kwargs, "transport": ng_transport})
+                self._portal = orig_async_client(*args, **{**kwargs, "transport": portal_transport})
+
+            async def __aenter__(self):
+                await self._ng.__aenter__()
+                await self._portal.__aenter__()
+                return self
+
+            async def __aexit__(self, *exc):
+                await self._ng.__aexit__(*exc)
+                await self._portal.__aexit__(*exc)
+
+            def _pick(self, url: str):
+                return self._portal if ":4000" in str(url) else self._ng
+
+            async def get(self, url, *args, **kwargs):
+                return await self._pick(url).get(url, *args, **kwargs)
+
+            async def post(self, url, *args, **kwargs):
+                return await self._pick(url).post(url, *args, **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", _RouteClient)
+        import app.onboarding.lab_router as lab_router_mod
+        import app.defense.router as defense_router_mod
+        monkeypatch.setattr(lab_router_mod.httpx, "AsyncClient", _RouteClient)
+        monkeypatch.setattr(defense_router_mod.httpx, "AsyncClient", _RouteClient)
+        monkeypatch.setattr(portal_mod.portal_state.ng_client, "last_real_fingerprint", None)
+        monkeypatch.setattr(portal_mod.portal_state.ng_client, "last_decoy_fingerprint", None)
+
+        with TestClient(console_mod.app) as c_client, TestClient(portal_mod.app), TestClient(ng_app) as ng_client:
+            # 1. Connect displays zero upfront schemas/data, connects terminal cleanly
+            conn_res = c_client.post("/api/console/connect", json={"target_url": "http://127.0.0.1:4000"})
+            assert conn_res.status_code == 200, conn_res.text
+            conn_body = conn_res.json()
+            assert conn_body["connected"] is True
+            assert conn_body["terminal"]["connected"] is True
+            assert "schemas" not in conn_body
+            assert "telemetry" not in conn_body
+            assert "decoy_database" not in conn_body
+
+            # 2. Execute queries across severities -> hits isolated decoy only, creates unauthorized alerts in NexusGuard
+            assert ng_client.post(
+                "/api/auth/login",
+                json={"email": "lab-e2e@nexusguard.local", "password": "LabPassword!2026"},
+            ).status_code == 200
+
+            for sid in ("low_discovery_probe", "high_repeated_schema_access", "critical_decoy_salary_access"):
+                r = c_client.post(f"/api/console/scenarios/{sid}/run")
+                assert r.status_code == 200, r.text
+                rb = r.json()
+                assert rb["blocked"] is False
+                # Attacker sees zero internal decoy schema names, banners, or real production rows
+                assert "nexusguard" not in str(rb["data"]).lower()
+                assert "decoy_only" not in str(rb["data"]).lower()
+                assert "Jordan Alvarez" not in str(rb)
+
+            events = ng_client.get(f"/api/events?site_id={site.id}").json()["items"]
+            assert len(events) == 3
+            assert all(ev["is_authorized_test"] is False for ev in events)
+            assert {ev["severity"] for ev in events} == {"LOW", "HIGH", "CRITICAL"}
+
+            # 3. Admin clicks Block IP & Revoke Session in NexusGuard -> hacker blocked IMMEDIATELY
+            latest_ev = events[0]
+            contain_res = ng_client.post(
+                "/api/defense/contain-threat",
+                json={
+                    "site_id": site.id,
+                    "event_id": latest_ev["id"],
+                    "source_ip": latest_ev["source_ip"],
+                    "device_session_id": conn_body["terminal"]["device_session_id"],
                 },
             )
+            assert contain_res.status_code == 200
+            assert contain_res.json()["containment_verified"] is True
 
-        async def post(self, url, headers=None, json=None):
-            if url.endswith("/lab-session"):
-                return _FakeResp(
-                    200,
-                    {"device_session_id": "labdev_test123", "source_ip": "198.51.100.77"},
-                )
-            _MockTargetClient.call_count += 1
-            if _MockTargetClient.call_count == 1:
-                return _FakeResp(
-                    200,
-                    {
-                        "status": "executed",
-                        "is_decoy": True,
-                        "records": [{"employee_code": "DECOY-9001"}],
-                        "nexusguard_delivery": {"accepted": True},
-                    },
-                )
-            return _FakeResp(403, {"detail": "Session labdev_test123 has been revoked"})
+            # Immediate rejection on follow-up query, session rotation, and reconnect from blocked IP
+            r_blocked = c_client.post("/api/console/scenarios/low_discovery_probe/run")
+            assert r_blocked.status_code == 200
+            assert r_blocked.json()["blocked"] is True
+            assert r_blocked.json()["http_status"] == 403
 
-    monkeypatch.setattr(console_mod.httpx, "AsyncClient", _MockTargetClient)
-
-    with TestClient(console_mod.app) as client:
-        st = client.get("/attack-console/api/console/target-status").json()
-        assert st["target_ready"] is True
-        assert "critical_decoy_salary_access" in st["supported_scenarios"]
-        assert "LAB-ONLY SECURITY CONSOLE" in client.get("/attack-console/").text
-
-        r1 = client.post("/api/console/scenarios/critical_decoy_salary_access/run")
-        assert r1.status_code == 200
-        assert r1.json()["blocked"] is False
-        assert r1.json()["device_session_id"] == "labdev_test123"
-
-        r2 = client.post("/api/console/scenarios/low_discovery_probe/run")
-        assert r2.status_code == 200
-        assert r2.json()["blocked"] is True
+            assert c_client.post("/api/console/session/new").status_code == 403
+            assert c_client.post("/api/console/connect", json={"target_url": "http://127.0.0.1:4000"}).status_code == 403
+    finally:
+        ng_app.dependency_overrides.clear()
+        db.close()

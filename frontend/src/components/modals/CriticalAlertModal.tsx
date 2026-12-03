@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { MonitoredSite, SecurityEvent } from '../../types/soc';
 import { apiFetch } from '../../utils/apiConfig';
+import { parseUtcDate } from '../../utils/formatters';
 
 interface CriticalAlertModalProps {
   event: SecurityEvent | null;
@@ -20,6 +21,8 @@ interface CriticalAlertModalProps {
   onClose: () => void;
   onAcknowledged: (event: SecurityEvent) => void;
   onContained?: () => void;
+  onUnblocked?: () => void;
+  onMarkHealthy?: (siteId: number) => Promise<void> | void;
   onViewDatabaseSchema: () => void;
 }
 
@@ -29,11 +32,16 @@ export const CriticalAlertModal: React.FC<CriticalAlertModalProps> = ({
   onClose,
   onAcknowledged,
   onContained,
+  onUnblocked,
+  onMarkHealthy,
   onViewDatabaseSchema,
 }) => {
   const [acknowledging, setAcknowledging] = useState(false);
   const [acknowledged, setAcknowledged] = useState(false);
   const [ackError, setAckError] = useState<string | null>(null);
+  const [unblocking, setUnblocking] = useState(false);
+  const [markingHealthy, setMarkingHealthy] = useState(false);
+  const [siteMarkedHealthy, setSiteMarkedHealthy] = useState(false);
 
   const [containmentState, setContainmentState] = useState<'NONE' | 'PENDING' | 'CONTAINED'>('NONE');
   const [containmentMessage, setContainmentMessage] = useState<string | null>(null);
@@ -43,6 +51,9 @@ export const CriticalAlertModal: React.FC<CriticalAlertModalProps> = ({
     setAcknowledging(false);
     setAcknowledged(false);
     setAckError(null);
+    setUnblocking(false);
+    setMarkingHealthy(false);
+    setSiteMarkedHealthy(false);
     if (event?.containmentVerified) {
       setContainmentState('CONTAINED');
       setContainmentMessage(
@@ -74,6 +85,54 @@ export const CriticalAlertModal: React.FC<CriticalAlertModalProps> = ({
   const affectedTarget = event.schemaName
     ? `${event.schemaName}${event.tableName ? `.${event.tableName}` : ''}`
     : event.tableName || event.targetDatabase || 'Unknown schema target';
+
+  const severityThemes: Record<string, {
+    frame: string;
+    header: string;
+    iconWrap: string;
+    iconColor: string;
+    badge: string;
+    chipBorder: string;
+    title: string;
+  }> = {
+    CRITICAL: {
+      frame: 'border-rose-500/70 shadow-rose-950/70',
+      header: 'from-rose-950/90 via-rose-900/50 to-[#111827] border-rose-500/40',
+      iconWrap: 'bg-rose-500/20 border-rose-400/50',
+      iconColor: 'text-rose-400',
+      badge: 'bg-rose-500 text-white',
+      chipBorder: 'border-rose-400/40 text-rose-200',
+      title: 'Critical Security Detection Alert',
+    },
+    HIGH: {
+      frame: 'border-orange-500/70 shadow-orange-950/60',
+      header: 'from-orange-950/90 via-orange-900/45 to-[#111827] border-orange-500/40',
+      iconWrap: 'bg-orange-500/20 border-orange-400/50',
+      iconColor: 'text-orange-400',
+      badge: 'bg-orange-500 text-slate-950',
+      chipBorder: 'border-orange-400/40 text-orange-200',
+      title: 'High-Severity Intrusion Alert',
+    },
+    MEDIUM: {
+      frame: 'border-amber-500/70 shadow-amber-950/50',
+      header: 'from-amber-950/85 via-amber-900/40 to-[#111827] border-amber-500/40',
+      iconWrap: 'bg-amber-500/20 border-amber-400/50',
+      iconColor: 'text-amber-400',
+      badge: 'bg-amber-400 text-slate-950',
+      chipBorder: 'border-amber-400/40 text-amber-200',
+      title: 'Medium-Severity Security Alert',
+    },
+    LOW: {
+      frame: 'border-cyan-500/70 shadow-cyan-950/50',
+      header: 'from-cyan-950/85 via-cyan-900/40 to-[#111827] border-cyan-500/40',
+      iconWrap: 'bg-cyan-500/20 border-cyan-400/50',
+      iconColor: 'text-cyan-400',
+      badge: 'bg-cyan-400 text-slate-950',
+      chipBorder: 'border-cyan-400/40 text-cyan-200',
+      title: 'Low-Severity Reconnaissance Alert',
+    },
+  };
+  const sevTheme = severityThemes[(event.severity || 'CRITICAL').toUpperCase()] || severityThemes.CRITICAL;
 
   const handleAcknowledge = async () => {
     if (acknowledging || acknowledged) return;
@@ -148,6 +207,44 @@ export const CriticalAlertModal: React.FC<CriticalAlertModalProps> = ({
     }
   };
 
+  const handleUnblockIp = async () => {
+    if (!event.sourceIp || unblocking) return;
+    setUnblocking(true);
+    setAckError(null);
+    try {
+      const res = await apiFetch(`/api/defense/unblock/${encodeURIComponent(event.sourceIp)}`, {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || 'Unable to unblock IP.');
+      }
+      setContainmentState('NONE');
+      setContainmentMessage(`IP ${event.sourceIp} has been unblocked.`);
+      onUnblocked?.();
+    } catch (err) {
+      setAckError(err instanceof Error ? err.message : 'Unable to unblock IP.');
+    } finally {
+      setUnblocking(false);
+    }
+  };
+
+  const handleMarkHealthy = async () => {
+    const targetSiteId = event.siteId || site?.id;
+    if (!targetSiteId || !onMarkHealthy || markingHealthy) return;
+    setMarkingHealthy(true);
+    setAckError(null);
+    try {
+      await onMarkHealthy(targetSiteId);
+      setSiteMarkedHealthy(true);
+      setContainmentMessage('Website threats resolved and status restored to Healthy.');
+    } catch (err) {
+      setAckError(err instanceof Error ? err.message : 'Unable to mark site healthy.');
+    } finally {
+      setMarkingHealthy(false);
+    }
+  };
+
   return (
     <div
       role="alertdialog"
@@ -156,19 +253,19 @@ export const CriticalAlertModal: React.FC<CriticalAlertModalProps> = ({
       aria-describedby="critical-alert-modal-desc"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
     >
-      <div className="w-full max-w-2xl rounded-2xl border-2 border-rose-500/70 bg-[#0B1120] shadow-2xl shadow-rose-950/70 overflow-hidden">
-        {/* Top Critical Header */}
-        <div className="px-6 py-4 bg-gradient-to-r from-rose-950/90 via-rose-900/50 to-[#111827] border-b border-rose-500/40 flex items-start justify-between gap-4">
+      <div className={`w-full max-w-2xl rounded-2xl border-2 bg-[#0B1120] shadow-2xl overflow-hidden ${sevTheme.frame}`}>
+        {/* Top Severity Header */}
+        <div className={`px-6 py-4 bg-gradient-to-r border-b flex items-start justify-between gap-4 ${sevTheme.header}`}>
           <div className="flex items-start gap-3.5">
-            <div className="w-11 h-11 rounded-xl bg-rose-500/20 border border-rose-400/50 flex items-center justify-center shrink-0">
-              <ShieldAlert className="w-6 h-6 text-rose-400" />
+            <div className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 ${sevTheme.iconWrap}`}>
+              <ShieldAlert className={`w-6 h-6 ${sevTheme.iconColor}`} />
             </div>
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <span className="px-2 py-0.5 rounded bg-rose-500 text-white text-[11px] font-bold tracking-wide uppercase">
+                <span className={`px-2 py-0.5 rounded text-[11px] font-bold tracking-wide uppercase ${sevTheme.badge}`}>
                   {event.severity}
                 </span>
-                <span className="px-2 py-0.5 rounded bg-slate-900/90 border border-rose-400/40 text-rose-200 font-mono text-[11px]">
+                <span className={`px-2 py-0.5 rounded bg-slate-900/90 border font-mono text-[11px] ${sevTheme.chipBorder}`}>
                   {event.eventType}
                 </span>
                 {event.isAuthorizedTest && (
@@ -182,7 +279,7 @@ export const CriticalAlertModal: React.FC<CriticalAlertModalProps> = ({
                 id="critical-alert-modal-title"
                 className="text-lg font-semibold text-white mt-1.5"
               >
-                Critical Security Detection Alert
+                {sevTheme.title}
               </h2>
             </div>
           </div>
@@ -238,7 +335,7 @@ export const CriticalAlertModal: React.FC<CriticalAlertModalProps> = ({
                 Event Timestamp
               </div>
               <div className="text-slate-100 mt-1">
-                {new Date(event.timestamp).toLocaleString()}
+                {parseUtcDate(event.timestamp).toLocaleString()}
               </div>
             </div>
 
@@ -319,6 +416,30 @@ export const CriticalAlertModal: React.FC<CriticalAlertModalProps> = ({
                   ? 'Verifying block...'
                   : 'Block IP & Revoke Session'}
               </button>
+            )}
+
+            {(event.siteId || site?.id) && containmentState === 'CONTAINED' && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleUnblockIp}
+                  disabled={unblocking}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-60 text-amber-200 text-xs font-semibold transition-colors"
+                >
+                  {unblocking ? 'Unblocking...' : `Unblock ${event.sourceIp}`}
+                </button>
+                {onMarkHealthy && !siteMarkedHealthy && site?.health_status !== 'Healthy' && (
+                  <button
+                    type="button"
+                    onClick={handleMarkHealthy}
+                    disabled={markingHealthy}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-500/50 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                    {markingHealthy ? 'Updating...' : 'Mark Website Healthy'}
+                  </button>
+                )}
+              </>
             )}
 
             <button

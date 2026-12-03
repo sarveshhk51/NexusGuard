@@ -24,6 +24,14 @@ from sqlalchemy.orm import declarative_base, relationship
 Base = declarative_base()
 
 
+def _utc_iso(dt: Optional[datetime]) -> Optional[str]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    return dt.astimezone(timezone.utc).isoformat()
+
+
 class SeverityEnum(str, enum.Enum):
     LOW = "LOW"
     MEDIUM = "MEDIUM"
@@ -126,7 +134,7 @@ class SecurityEvent(Base):
             "tenant_id": self.tenant_id,
             "site_id": self.site_id,
             "source_type": self.source_type,
-            "timestamp": self.timestamp.isoformat() if self.timestamp else None,
+            "timestamp": _utc_iso(self.timestamp),
             "target_id": self.target_id,
             "engine": self.engine,
             "database_name": self.database_name,
@@ -144,7 +152,7 @@ class SecurityEvent(Base):
             "severity": self.severity,
             "detection_reason": self.detection_reason,
             "status": self.status,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "created_at": _utc_iso(self.created_at),
         }
 
 
@@ -174,9 +182,9 @@ class Alert(Base):
             "event_id": self.event_id,
             "severity": self.severity,
             "status": self.status,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "acknowledged_at": self.acknowledged_at.isoformat() if self.acknowledged_at else None,
-            "resolved_at": self.resolved_at.isoformat() if self.resolved_at else None,
+            "created_at": _utc_iso(self.created_at),
+            "acknowledged_at": _utc_iso(self.acknowledged_at),
+            "resolved_at": _utc_iso(self.resolved_at),
             "assigned_user_id": self.assigned_user_id,
             "event": self.security_event.to_dict() if self.security_event else None,
         }

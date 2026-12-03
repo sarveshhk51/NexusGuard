@@ -639,6 +639,11 @@ ${codeBlock}
     );
   }
 
+  const isSiteConnected =
+    selectedSite.onboarding_state === 'connected' &&
+    selectedSite.health_status !== 'Not connected';
+  const showPreConnectionInfo = !isSiteConnected || Boolean(revealedKey);
+
   const snippet = getServerSnippet(selectedSite);
   const aiPrompt = getAiAgentPrompt(selectedSite, snippet);
 
@@ -693,7 +698,9 @@ ${codeBlock}
           <div className="flex items-center gap-2">
             <Key className="w-4 h-4 text-blue-400" aria-hidden="true" />
             <h3 className="text-sm font-semibold text-slate-100">
-              1. Server ingestion API key (1 active key per account)
+              {showPreConnectionInfo
+                ? '1. Server ingestion API key (1 active key per account)'
+                : 'Server ingestion API key'}
             </h3>
           </div>
           {selectedSite.active_key && (
@@ -778,7 +785,8 @@ ${codeBlock}
         )}
       </div>
 
-      {/* 2. Server-Side Integration Instructions & Codeblock / AI Prompt */}
+      {/* 2. Server-Side Integration Instructions & Codeblock / AI Prompt (hidden once connected) */}
+      {showPreConnectionInfo && (
       <div className="rounded-lg bg-soc-canvas/70 border border-soc-border p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -904,6 +912,7 @@ ${codeBlock}
           </button>
         </div>
       </div>
+      )}
 
       {/* Step 3: Read-only Metadata Schema Discovery */}
       <div className="soc-card p-5 space-y-3 border border-slate-800/80">

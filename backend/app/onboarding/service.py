@@ -35,6 +35,14 @@ SUPPORTED_RUNTIMES = {
     "nextjs": "Next.js App Router (Server)",
 }
 
+
+def _utc_iso(dt: Optional[datetime]) -> Optional[str]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    return dt.astimezone(timezone.utc).isoformat()
+
 INGEST_RATE_LIMIT_PER_MIN = int(os.getenv("INGEST_RATE_LIMIT_PER_MIN", "120"))
 
 
@@ -182,25 +190,21 @@ class OnboardingService:
             if not site.domain_verified
             else None,
             "domain_verified": site.domain_verified,
-            "domain_verified_at": site.domain_verified_at.isoformat() if site.domain_verified_at else None,
+            "domain_verified_at": _utc_iso(site.domain_verified_at),
             "last_verification_error": site.last_verification_error,
             "onboarding_state": site.onboarding_state,
             "health_status": computed_health,
             "deployment_confirmed": site.deployment_confirmed,
             "incident_confirmed": site.incident_confirmed,
             "incident_note": site.incident_note,
-            "last_heartbeat_at": site.last_heartbeat_at.isoformat() if site.last_heartbeat_at else None,
-            "last_event_at": site.last_event_at.isoformat() if site.last_event_at else None,
+            "last_heartbeat_at": _utc_iso(site.last_heartbeat_at),
+            "last_event_at": _utc_iso(site.last_event_at),
             "last_error": site.last_error,
             "heartbeat_interval_seconds": site.heartbeat_interval_seconds,
             "schema_scan_authorized": bool(site.schema_scan_authorized),
-            "schema_scan_authorized_at": (
-                site.schema_scan_authorized_at.isoformat() if site.schema_scan_authorized_at else None
-            ),
+            "schema_scan_authorized_at": _utc_iso(site.schema_scan_authorized_at),
             "schema_scan_interval_seconds": site.schema_scan_interval_seconds,
-            "last_schema_scan_at": (
-                site.last_schema_scan_at.isoformat() if site.last_schema_scan_at else None
-            ),
+            "last_schema_scan_at": _utc_iso(site.last_schema_scan_at),
             "last_schema_fingerprint": site.last_schema_fingerprint,
             "last_schema_error": site.last_schema_error,
             "is_authorized_demo_lab": bool(site.is_authorized_demo_lab),
@@ -209,13 +213,13 @@ class OnboardingService:
                 {
                     "id": active_key.id,
                     "key_prefix": active_key.key_prefix,
-                    "created_at": active_key.created_at.isoformat(),
-                    "last_used_at": active_key.last_used_at.isoformat() if active_key.last_used_at else None,
+                    "created_at": _utc_iso(active_key.created_at),
+                    "last_used_at": _utc_iso(active_key.last_used_at),
                 }
                 if active_key
                 else None
             ),
-            "created_at": site.created_at.isoformat(),
+            "created_at": _utc_iso(site.created_at),
         }
 
     def create_site(
@@ -655,7 +659,7 @@ class OnboardingService:
                     "device_session_id": e.device_session_id or meta.get("device_session_id"),
                     "containment_status": e.containment_status,
                     "containment_verified": e.containment_verified,
-                    "timestamp": e.timestamp.isoformat() if e.timestamp else None,
+                    "timestamp": _utc_iso(e.timestamp),
                     "detection_reason": e.detection_reason,
                     "is_authorized_test": bool(meta.get("is_authorized_test")),
                 }
@@ -673,7 +677,7 @@ class OnboardingService:
                 "schemas": snap.schemas_json,
                 "total_tables": snap.total_tables,
                 "total_relationships": snap.total_relationships,
-                "scanned_at": snap.scanned_at.isoformat(),
+                "scanned_at": _utc_iso(snap.scanned_at),
             }
 
         real_dto = _serialize_snap(latest_real)

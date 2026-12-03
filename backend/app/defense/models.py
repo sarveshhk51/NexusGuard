@@ -48,6 +48,6 @@ class BlockedIP(Base):
             "verification_note": self.verification_note,
             "is_attack_test_block": bool(self.is_attack_test_block),
             "is_active": self.is_active,
-            "blocked_at": self.blocked_at.isoformat() if self.blocked_at else None,
-            "unblocked_at": self.unblocked_at.isoformat() if self.unblocked_at else None,
+            "blocked_at": (self.blocked_at.replace(tzinfo=timezone.utc) if self.blocked_at and self.blocked_at.tzinfo is None else self.blocked_at).isoformat() if self.blocked_at else None,
+            "unblocked_at": (self.unblocked_at.replace(tzinfo=timezone.utc) if self.unblocked_at and self.unblocked_at.tzinfo is None else self.unblocked_at).isoformat() if self.unblocked_at else None,
         }

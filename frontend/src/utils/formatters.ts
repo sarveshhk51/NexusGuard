@@ -39,8 +39,16 @@ export function getSeverityClasses(severity: SeverityLevel): {
   }
 }
 
+export function parseUtcDate(isoString: string): Date {
+  const trimmed = (isoString || '').trim();
+  if (!trimmed) return new Date(NaN);
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+  const normalized = hasTz ? trimmed : `${trimmed.includes('T') ? trimmed : trimmed.replace(' ', 'T')}Z`;
+  return new Date(normalized);
+}
+
 export function formatRelativeTime(isoString: string): string {
-  const date = new Date(isoString);
+  const date = parseUtcDate(isoString);
   const now = new Date();
   const diffInSeconds = Math.max(0, Math.floor((now.getTime() - date.getTime()) / 1000));
 
@@ -71,7 +79,7 @@ export function evaluateHeartbeatState(site: MonitoredSite | null): HeartbeatEva
       isExpired: false,
     };
   }
-  const ts = new Date(site.last_heartbeat_at).getTime();
+  const ts = parseUtcDate(site.last_heartbeat_at).getTime();
   const ageSeconds = Number.isNaN(ts) ? null : Math.max(0, Math.floor((Date.now() - ts) / 1000));
   const interval = Math.max(15, site.heartbeat_interval_seconds || 60);
   const isExpired = ageSeconds !== null && ageSeconds > interval * 3;

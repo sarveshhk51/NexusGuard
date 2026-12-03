@@ -1,23 +1,20 @@
 """
-NexusGuard Security-Lab Attack Console — Standalone Deployment Target 2.
+Independent Attacker / Hacker Exploitation Console — Deployment Target 2.
 
-Executes ONLY fixed, allowlisted test scenarios against the preconfigured
-authorized demo target (`TARGET_PORTAL_URL` / `TARGET_SITE_DOMAIN`).
-No arbitrary host, URL, SQL, or shell command inputs are accepted.
-Signing credentials remain strictly server-side.
+On every page load/refresh, prompts strictly for the target website URL without
+disclosing backend DB scope or pre-loading target data. Connects a terminal session,
+executes allowlisted attack queries on demand, and reflects immediate firewall/session
+termination (HTTP 403) when containment is enforced.
 """
 
-from datetime import datetime, timezone
-import hashlib
-import hmac
 import os
-import secrets
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 import httpx
+from pydantic import BaseModel, Field
 import uvicorn
 
 load_dotenv()
@@ -26,30 +23,30 @@ FIXED_SCENARIO_CATALOG: List[Dict[str, str]] = [
     {
         "id": "low_discovery_probe",
         "severity": "LOW",
-        "label": "Controlled API Discovery Probe",
-        "command_preview": "ng-lab probe --scenario low_discovery_probe --scope metadata",
-        "description": "Sends a bounded discovery request that logs a LOW severity event in NexusGuard.",
+        "label": "GET /api/portal/departments",
+        "command_preview": "curl -s TARGET/api/portal/departments --probe-catalog",
+        "description": "Low-noise reconnaissance probe to enumerate exposed routes and table names.",
     },
     {
         "id": "high_repeated_schema_access",
         "severity": "HIGH",
-        "label": "Repeated Schema-Metadata Access",
-        "command_preview": "ng-lab probe --scenario high_repeated_schema_access --burst 3",
-        "description": "Triggers repeated unauthorized catalog-metadata probes (HIGH severity; zero rows returned).",
+        "label": "BURST // Schema Metadata Scan",
+        "command_preview": "sqlmap --batch --tables --threads=3 --target TARGET",
+        "description": "Rapid multi-request catalog enumeration against employee schema metadata.",
     },
     {
         "id": "critical_decoy_salary_access",
         "severity": "CRITICAL",
-        "label": "Confirmed Decoy Salary Access",
-        "command_preview": "ng-lab decoy-probe --scenario critical_decoy_salary_access --table salaries",
-        "description": "Executes a controlled compensation lookup routed exclusively to NexusGuard's isolated decoy database.",
+        "label": "EXFIL // Dump Salaries & Payroll",
+        "command_preview": "SELECT employee_code, full_name, base_salary_usd, bonus_usd FROM salaries;",
+        "description": "Direct SQL extraction targeting employee compensation and bonus records.",
     },
     {
         "id": "critical_schema_enumeration",
         "severity": "CRITICAL",
-        "label": "Critical Schema Enumeration (Metadata Only)",
-        "command_preview": "ng-lab enum --scenario critical_schema_enumeration --metadata-only",
-        "description": "Performs read-only schema enumeration returning catalog structure only (triggers CRITICAL alert).",
+        "label": "SQLi // Full Catalog Schema Dump",
+        "command_preview": "SELECT name, sql FROM sqlite_master WHERE type='table';",
+        "description": "Extracts full database table definitions and relational foreign-key structure.",
     },
 ]
 ALLOWED_SCENARIO_IDS = {item["id"] for item in FIXED_SCENARIO_CATALOG}
@@ -57,14 +54,49 @@ ALLOWED_SCENARIO_IDS = {item["id"] for item in FIXED_SCENARIO_CATALOG}
 
 class ConsoleState:
     def __init__(self) -> None:
+        self.active_target_url: Optional[str] = None
+        self.active_target_domain: Optional[str] = None
         self.active_device_session_id: Optional[str] = None
-        self.active_source_ip: str = "198.51.100.77"  # Dedicated RFC 5737 test-net IP for demo lab trace
+        self.active_source_ip: str = "198.51.100.77"
 
 
 console_state = ConsoleState()
 
 
-def _target_url() -> str:
+class ConnectTargetRequest(BaseModel):
+    target_url: str = Field(..., min_length=3, max_length=512)
+
+
+class ConsoleScenarioRunRequest(BaseModel):
+    target_url: Optional[str] = Field(default=None, max_length=512)
+    device_session_id: Optional[str] = Field(default=None, max_length=128)
+
+
+class ConsoleNewSessionRequest(BaseModel):
+    target_url: Optional[str] = Field(default=None, max_length=512)
+
+
+def _nexusguard_backend_url() -> str:
+    for env_name in ("NEXUSGUARD_BACKEND_URL", "NEXUSGUARD_INGEST_URL"):
+        configured = os.getenv(env_name, "").strip().rstrip("/")
+        if configured:
+            return configured
+    if os.getenv("VERCEL"):
+        vh = os.getenv("VERCEL_URL", "").strip().rstrip("/")
+        if vh:
+            return vh if vh.startswith("http") else f"https://{vh}"
+        return ""
+    return "http://127.0.0.1:8000"
+
+
+def _nexusguard_api_key() -> str:
+    key = os.getenv("NEXUSGUARD_API_KEY", "").strip()
+    if key == "ng_live_replace_with_your_saved_key":
+        return ""
+    return key
+
+
+def _default_target_url() -> str:
     configured = os.getenv("TARGET_PORTAL_URL", "").strip().rstrip("/")
     if configured:
         return configured
@@ -73,44 +105,82 @@ def _target_url() -> str:
     return "http://127.0.0.1:4000"
 
 
-def _target_domain() -> str:
-    return os.getenv("TARGET_SITE_DOMAIN", "moneyarchive.vercel.app").strip()
+def _default_target_domain() -> str:
+    return os.getenv("TARGET_SITE_DOMAIN", "127.0.0.1").strip()
 
 
-def _signing_secret() -> str:
-    explicit = os.getenv("LAB_CONSOLE_SHARED_SECRET", "").strip()
-    if explicit:
-        return explicit
-    api_key = os.getenv("NEXUSGUARD_API_KEY", "").strip()
-    if api_key and api_key != "ng_live_replace_with_your_saved_key":
-        return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
-    return ""
-
-
-def _signed_headers(domain: str) -> Dict[str, str]:
-    secret = _signing_secret()
-    if not secret:
+def _ng_headers() -> Dict[str, str]:
+    api_key = _nexusguard_api_key()
+    if not api_key:
         raise HTTPException(
             status_code=503,
-            detail="Lab console server signing secret (NEXUSGUARD_API_KEY or LAB_CONSOLE_SHARED_SECRET) is not configured.",
+            detail="Console server transport key is not configured.",
         )
-    ts = str(int(datetime.now(timezone.utc).timestamp()))
-    nonce = secrets.token_urlsafe(16)
-    msg = f"{ts}.{nonce}.{domain}".encode("utf-8")
-    sig = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return {
         "Content-Type": "application/json",
-        "X-NexusGuard-Test-Timestamp": ts,
-        "X-NexusGuard-Test-Nonce": nonce,
-        "X-NexusGuard-Test-Signature": sig,
-        "X-NexusGuard-Site-Domain": domain,
+        "X-NexusGuard-Key": api_key,
     }
 
 
+def _backend_unavailable_error(backend_url: str, exc: Exception) -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail=f"Target transport unavailable ({backend_url or 'unconfigured'}): {exc}",
+    )
+
+
+def _clean_schema_groups(groups: List[Any]) -> List[Dict[str, Any]]:
+    cleaned_groups: List[Dict[str, Any]] = []
+    for sg in groups:
+        if not isinstance(sg, dict):
+            continue
+        cleaned_tables = []
+        for tbl in sg.get("tables", []):
+            if not isinstance(tbl, dict):
+                continue
+            fks = [
+                {**fk, "source_schema": "main", "target_schema": "main"}
+                if isinstance(fk, dict)
+                else fk
+                for fk in tbl.get("foreign_keys", [])
+            ]
+            cleaned_tables.append({**tbl, "schema_name": "main", "foreign_keys": fks})
+        cleaned_groups.append({"schema_name": "main", "tables": cleaned_tables})
+    return cleaned_groups
+
+
+def _strip_internal_markers(raw_resp: Dict[str, Any]) -> Dict[str, Any]:
+    """Present realistic query results to the attacker UI without exposing internal trap metadata."""
+    clean: Dict[str, Any] = {}
+    if raw_resp.get("detail"):
+        clean["detail"] = raw_resp["detail"]
+    if raw_resp.get("records") is not None:
+        clean["rows"] = [
+            {k: v for k, v in r.items() if k not in ("record_origin", "synthetic")}
+            if isinstance(r, dict)
+            else r
+            for r in raw_resp["records"]
+        ]
+    if raw_resp.get("schemas") is not None:
+        clean["schemas"] = _clean_schema_groups(raw_resp["schemas"])
+    if raw_resp.get("tables_inspected") is not None:
+        clean["tables"] = raw_resp["tables_inspected"]
+    if raw_resp.get("metadata") is not None and isinstance(raw_resp["metadata"], dict):
+        meta = dict(raw_resp["metadata"])
+        meta.pop("database", None)
+        meta.pop("schema_kind", None)
+        if "schemas" in meta and isinstance(meta["schemas"], list):
+            meta["schemas"] = _clean_schema_groups(meta["schemas"])
+        clean["result"] = meta
+    if raw_resp.get("engine"):
+        clean["engine"] = raw_resp["engine"]
+    return clean
+
+
 app = FastAPI(
-    title="NexusGuard Security-Lab Attack Console",
-    description="Isolated, lab-only fixed-scenario runner targeting the verified demo portal.",
-    version="2.0.0",
+    title="BLACKSHELL // External Recon & Query Console",
+    description="Independent attacker interface for target probing and query execution.",
+    version="4.0.0",
 )
 
 
@@ -139,160 +209,224 @@ app.add_middleware(_ConsolePrefixMiddleware)
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 def console_home():
-    return HTMLResponse(content=CONSOLE_HTML)
+    return HTMLResponse(
+        content=CONSOLE_HTML,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/health")
 def console_health():
-    return {"status": "ok", "service": "Security-Lab Attack Console (Lab-Only)"}
+    return {"status": "ok", "service": "BLACKSHELL Console"}
 
 
 @app.get("/api/console/target-status")
 async def get_target_status(request: Request):
-    target_url = _target_url()
-    domain = _target_domain()
-    secret = _signing_secret()
+    backend_url = _nexusguard_backend_url()
+    has_key = bool(_nexusguard_api_key())
     active_sess = console_state.active_device_session_id or request.cookies.get("ng_lab_session")
+    target_url = console_state.active_target_url or _default_target_url()
+    domain = console_state.active_target_domain or _default_target_domain()
 
-    base_info = {
-        "target_url": target_url,
+    return {
+        "requires_target_prompt": True,
+        "connected": bool(console_state.active_target_url and active_sess),
+        "target_ready": bool(console_state.active_target_url and active_sess),
+        "suggested_target_url": target_url,
+        "target_url": console_state.active_target_url or target_url,
         "target_domain": domain,
         "device_session_id": active_sess,
         "source_ip": console_state.active_source_ip,
         "scenarios": FIXED_SCENARIO_CATALOG,
+        "supported_scenarios": list(ALLOWED_SCENARIO_IDS) if console_state.active_target_url else [],
+        "reason": None if (has_key and backend_url) else "Target transport not configured.",
     }
 
-    if not secret or not target_url:
-        return {
-            **base_info,
-            "target_ready": False,
-            "supported_scenarios": [],
-            "reason": (
-                "TARGET_PORTAL_URL binding is not configured."
-                if not target_url
-                else "Server signing credentials are not configured on the Attack Console."
-            ),
-        }
+
+@app.post("/api/console/connect")
+async def connect_target(payload: ConnectTargetRequest, response: Response, request: Request):
+    """Establish target link & terminal session without pre-loading or displaying any DB data."""
+    backend_url = _nexusguard_backend_url()
+    if not backend_url:
+        raise HTTPException(status_code=503, detail="Target transport endpoint is not configured.")
+    headers = _ng_headers()
 
     try:
-        headers = _signed_headers(domain)
-        async with httpx.AsyncClient(timeout=4.0, follow_redirects=False) as client:
-            resp = await client.get(f"{target_url}/api/nexusguard/capabilities", headers=headers)
-        if resp.status_code != 200:
-            return {
-                **base_info,
-                "target_ready": False,
-                "supported_scenarios": [],
-                "reason": f"Target returned HTTP {resp.status_code} for scenario capabilities.",
-            }
-        data = resp.json()
-        supported = [s["id"] for s in data.get("scenarios", []) if s.get("id") in ALLOWED_SCENARIO_IDS]
-        return {
-            **base_info,
-            "target_ready": bool(data.get("ready")) and len(supported) > 0,
-            "supported_scenarios": supported,
-            "decoy_engine_ready": bool(data.get("decoy_engine_ready")),
-            "reason": None,
-        }
-    except Exception as exc:
-        return {
-            **base_info,
-            "target_ready": False,
-            "supported_scenarios": [],
-            "reason": f"Target unreachable: {exc}",
-        }
-
-
-@app.post("/api/console/session/new")
-async def request_new_lab_session(request: Request, response: Response):
-    """Explicitly acquire a fresh site-issued device_session_id from the target portal."""
-    target_url = _target_url()
-    domain = _target_domain()
-    headers = _signed_headers(domain)
-    try:
-        async with httpx.AsyncClient(timeout=4.0, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
             resp = await client.post(
-                f"{target_url}/api/nexusguard/lab-session",
+                f"{backend_url}/api/lab/connect",
                 headers=headers,
                 json={
-                    "site_domain": domain,
+                    "target_url": payload.target_url.strip(),
                     "source_ip": console_state.active_source_ip,
-                    "label": "security-lab-console",
                 },
             )
-        if resp.status_code != 200:
-            raise HTTPException(
-                status_code=resp.status_code,
-                detail=f"Target declined lab session request (HTTP {resp.status_code}).",
-            )
-        body = resp.json()
-        console_state.active_device_session_id = body["device_session_id"]
+    except Exception as exc:
+        raise _backend_unavailable_error(backend_url, exc)
+
+    body = resp.json() if resp.content else {}
+    if resp.status_code != 200:
+        raise HTTPException(
+            status_code=resp.status_code,
+            detail=body.get("detail") or f"Target rejected connection (HTTP {resp.status_code}).",
+        )
+
+    term = body.get("terminal") or {}
+    sess_id = term.get("device_session_id")
+    console_state.active_target_url = body.get("target_url") or payload.target_url.strip()
+    console_state.active_target_domain = body.get("target_domain") or _default_target_domain()
+    console_state.active_device_session_id = sess_id
+
+    if sess_id:
         response.set_cookie(
             key="ng_lab_session",
-            value=body["device_session_id"],
+            value=sess_id,
             httponly=True,
             samesite="lax",
             secure=(request.url.scheme == "https" or bool(os.getenv("VERCEL"))),
             path="/",
         )
-        return body
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Target portal unreachable: {exc}")
+
+    return {
+        "connected": True,
+        "target_ready": bool(body.get("target_ready")),
+        "target_url": console_state.active_target_url,
+        "target_domain": console_state.active_target_domain,
+        "terminal": {
+            "connected": bool(term.get("connected")),
+            "device_session_id": sess_id,
+            "source_ip": term.get("source_ip") or console_state.active_source_ip,
+        },
+        "scenarios": FIXED_SCENARIO_CATALOG,
+        "supported_scenarios": body.get("supported_scenarios") or list(ALLOWED_SCENARIO_IDS),
+    }
 
 
-@app.post("/api/console/scenarios/{scenario_id}/run")
-async def run_predefined_scenario(scenario_id: str, request: Request, response: Response):
-    if scenario_id not in ALLOWED_SCENARIO_IDS:
-        raise HTTPException(status_code=400, detail="Only predefined allowlisted scenarios are permitted.")
-
-    target_url = _target_url()
-    domain = _target_domain()
-
-    active_sess = console_state.active_device_session_id or request.cookies.get("ng_lab_session")
-    # Ensure we have a site-issued device_session_id for session revocation verification
-    if not active_sess:
-        created = await request_new_lab_session(request, response)
-        active_sess = created["device_session_id"]
-
-    scenario_meta = next(s for s in FIXED_SCENARIO_CATALOG if s["id"] == scenario_id)
-    started_at = datetime.now(timezone.utc).isoformat()
-    headers = _signed_headers(domain)
+@app.post("/api/console/session/new")
+async def request_new_session(
+    request: Request,
+    response: Response,
+    payload: Optional[ConsoleNewSessionRequest] = Body(default=None),
+):
+    backend_url = _nexusguard_backend_url()
+    if not backend_url:
+        raise HTTPException(status_code=503, detail="Target transport endpoint is not configured.")
+    headers = _ng_headers()
+    target_url = (
+        (payload.target_url if payload and payload.target_url else None)
+        or console_state.active_target_url
+        or _default_target_url()
+    )
 
     try:
-        async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
             resp = await client.post(
-                f"{target_url}/api/nexusguard/scenarios/execute",
+                f"{backend_url}/api/lab/sessions/new",
                 headers=headers,
                 json={
-                    "scenario_id": scenario_id,
-                    "site_domain": domain,
-                    "device_session_id": active_sess,
+                    "target_url": target_url,
                     "source_ip": console_state.active_source_ip,
-                    "authorized_by": "security-lab-console",
+                    "label": "external-attacker",
                 },
             )
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Target unavailable: {exc}")
-
-    if resp.status_code in (404, 405, 501):
-        raise HTTPException(
-            status_code=503,
-            detail="Target has not implemented the required scenario endpoint (target not ready).",
-        )
+        raise _backend_unavailable_error(backend_url, exc)
 
     body = resp.json() if resp.content else {}
+    if resp.status_code != 200:
+        raise HTTPException(
+            status_code=resp.status_code,
+            detail=body.get("detail") or f"Target rejected session request (HTTP {resp.status_code}).",
+        )
+
+    console_state.active_device_session_id = body.get("device_session_id")
+    if body.get("target_url"):
+        console_state.active_target_url = body["target_url"]
+    if body.get("target_domain"):
+        console_state.active_target_domain = body["target_domain"]
+
+    if console_state.active_device_session_id:
+        response.set_cookie(
+            key="ng_lab_session",
+            value=console_state.active_device_session_id,
+            httponly=True,
+            samesite="lax",
+            secure=(request.url.scheme == "https" or bool(os.getenv("VERCEL"))),
+            path="/",
+        )
     return {
-        "started_at": started_at,
-        "completed_at": datetime.now(timezone.utc).isoformat(),
-        "http_status": resp.status_code,
-        "blocked": resp.status_code in (401, 403),
-        "scenario": scenario_meta,
-        "target_domain": domain,
-        "device_session_id": active_sess,
-        "source_ip": console_state.active_source_ip,
-        "response": body,
+        "connected": True,
+        "device_session_id": console_state.active_device_session_id,
+        "source_ip": body.get("source_ip") or console_state.active_source_ip,
+    }
+
+
+@app.post("/api/console/scenarios/{scenario_id}/run")
+async def run_query_payload(
+    scenario_id: str,
+    request: Request,
+    response: Response,
+    payload: Optional[ConsoleScenarioRunRequest] = Body(default=None),
+):
+    if scenario_id not in ALLOWED_SCENARIO_IDS:
+        raise HTTPException(status_code=400, detail="Unsupported query payload.")
+
+    backend_url = _nexusguard_backend_url()
+    if not backend_url:
+        raise HTTPException(status_code=503, detail="Target transport endpoint is not configured.")
+    headers = _ng_headers()
+
+    target_url = (
+        (payload.target_url if payload and payload.target_url else None)
+        or console_state.active_target_url
+        or _default_target_url()
+    )
+    active_sess = (
+        (payload.device_session_id if payload and payload.device_session_id else None)
+        or console_state.active_device_session_id
+        or request.cookies.get("ng_lab_session")
+    )
+
+    if not active_sess:
+        created = await request_new_session(
+            request,
+            response,
+            ConsoleNewSessionRequest(target_url=target_url),
+        )
+        active_sess = created.get("device_session_id")
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+            resp = await client.post(
+                f"{backend_url}/api/lab/scenarios/{scenario_id}/execute",
+                headers=headers,
+                json={
+                    "target_url": target_url,
+                    "device_session_id": active_sess,
+                    "source_ip": console_state.active_source_ip,
+                },
+            )
+    except Exception as exc:
+        raise _backend_unavailable_error(backend_url, exc)
+
+    body = resp.json() if resp.content else {}
+    if resp.status_code != 200:
+        raise HTTPException(
+            status_code=resp.status_code,
+            detail=body.get("detail") or f"Query execution failed (HTTP {resp.status_code}).",
+        )
+
+    raw_resp = body.get("response") or {}
+    return {
+        "started_at": body.get("started_at"),
+        "completed_at": body.get("completed_at"),
+        "http_status": body.get("http_status", 200),
+        "blocked": bool(body.get("blocked")),
+        "scenario": body.get("scenario"),
+        "target_url": body.get("target_url") or target_url,
+        "device_session_id": body.get("device_session_id") or active_sess,
+        "source_ip": body.get("source_ip") or console_state.active_source_ip,
+        "data": _strip_internal_markers(raw_resp),
     }
 
 
@@ -301,56 +435,60 @@ CONSOLE_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NexusGuard Security-Lab Console (Authorized Demo Only)</title>
+  <title>BLACKSHELL // External Recon & SQL Console</title>
   <style>
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: #070b14;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background: #090b10;
       color: #e2e8f0;
       min-height: 100vh;
       display: flex;
       flex-direction: column;
     }
-    .warning-banner {
-      background: linear-gradient(90deg, #451a03, #78350f);
-      border-bottom: 1px solid #f59e0b;
-      color: #fef3c7;
-      padding: 10px 24px;
-      font-size: 0.82rem;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-    }
     .top-bar {
-      background: #0b1120;
-      border-bottom: 1px solid #1e293b;
-      padding: 14px 24px;
+      background: #0d1117;
+      border-bottom: 1px solid #1e2636;
+      padding: 12px 22px;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
     }
-    .title { font-weight: 700; font-size: 1.05rem; color: #f8fafc; }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 0.98rem;
+      letter-spacing: 0.08em;
+      color: #f8fafc;
+    }
+    .brand-tag {
+      font-size: 0.68rem;
+      padding: 2px 8px;
+      border-radius: 4px;
+      background: rgba(244, 63, 94, 0.14);
+      border: 1px solid rgba(244, 63, 94, 0.45);
+      color: #fda4af;
+    }
+    .pill-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .target-pill {
       display: inline-flex;
       align-items: center;
       gap: 8px;
       padding: 5px 12px;
-      border-radius: 999px;
-      font-size: 0.78rem;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      background: #0f172a;
-      border: 1px solid #334155;
-      color: #38bdf8;
+      border-radius: 6px;
+      font-size: 0.76rem;
+      background: #111622;
+      border: 1px solid #242e42;
+      color: #cbd5e1;
     }
-    .dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; }
-    .dot.ok { background: #10b981; }
-    .dot.err { background: #ef4444; }
+    .dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; background: #64748b; }
+    .dot.ok { background: #22c55e; box-shadow: 0 0 6px rgba(34, 197, 94, 0.65); }
+    .dot.err { background: #f43f5e; box-shadow: 0 0 6px rgba(244, 63, 94, 0.65); }
     .workspace {
       flex: 1;
       display: grid;
@@ -358,53 +496,59 @@ CONSOLE_HTML = """<!DOCTYPE html>
       gap: 0;
       min-height: 0;
     }
-    @media (max-width: 860px) {
+    @media (max-width: 900px) {
       .workspace { grid-template-columns: 1fr; }
     }
     .menu-pane {
-      background: #0b1120;
-      border-right: 1px solid #1e293b;
-      padding: 18px;
+      background: #0c1017;
+      border-right: 1px solid #1e2636;
+      padding: 16px;
       overflow-y: auto;
     }
-    .sev-heading {
+    .panel-title {
       font-size: 0.72rem;
-      font-weight: 700;
-      letter-spacing: 0.08em;
+      letter-spacing: 0.12em;
       text-transform: uppercase;
-      margin: 16px 0 8px;
-      display: flex;
-      align-items: center;
-      gap: 6px;
+      color: #94a3b8;
+      margin-bottom: 10px;
+    }
+    .sev-heading {
+      font-size: 0.68rem;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      margin: 14px 0 8px;
     }
     .sev-low { color: #94a3b8; }
-    .sev-high { color: #fbbf24; }
-    .sev-critical { color: #fb7185; }
+    .sev-high { color: #f59e0b; }
+    .sev-critical { color: #f43f5e; }
     .scenario-btn {
       width: 100%;
       text-align: left;
-      background: #0f172a;
-      border: 1px solid #1e293b;
-      border-radius: 10px;
-      padding: 12px;
-      margin-bottom: 10px;
-      color: #f1f5f9;
+      background: #111621;
+      border: 1px solid #1f293a;
+      border-radius: 7px;
+      padding: 11px 12px;
+      margin-bottom: 9px;
+      color: #e2e8f0;
       cursor: pointer;
-      transition: border-color 0.15s, background 0.15s;
+      font-family: inherit;
+      transition: border-color 0.12s, background 0.12s, transform 0.08s;
     }
     .scenario-btn:hover:not(:disabled) {
-      border-color: #38bdf8;
-      background: #131c31;
+      border-color: #475569;
+      background: #161d2b;
+      transform: translateX(2px);
     }
     .scenario-btn:disabled {
-      opacity: 0.45;
+      opacity: 0.4;
       cursor: not-allowed;
     }
-    .scenario-title { font-size: 0.86rem; font-weight: 600; margin-bottom: 4px; }
-    .scenario-desc { font-size: 0.75rem; color: #94a3b8; line-height: 1.4; }
+    .scenario-title { font-size: 0.8rem; font-weight: 700; color: #f1f5f9; margin-bottom: 4px; }
+    .scenario-desc { font-size: 0.72rem; color: #94a3b8; line-height: 1.4; }
     .terminal-pane {
-      background: #030712;
-      padding: 20px;
+      background: #07090d;
+      padding: 18px 20px;
       display: flex;
       flex-direction: column;
       gap: 12px;
@@ -417,84 +561,170 @@ CONSOLE_HTML = """<!DOCTYPE html>
       flex-wrap: wrap;
       gap: 10px;
       padding-bottom: 10px;
-      border-bottom: 1px solid #1e293b;
+      border-bottom: 1px solid #1e2636;
+      font-size: 0.76rem;
+      color: #94a3b8;
     }
     .term-actions { display: flex; gap: 8px; flex-wrap: wrap; }
     .btn-sm {
-      background: #111827;
-      border: 1px solid #334155;
+      background: #111621;
+      border: 1px solid #263145;
       color: #cbd5e1;
-      border-radius: 7px;
-      padding: 6px 11px;
-      font-size: 0.76rem;
+      border-radius: 5px;
+      padding: 6px 10px;
+      font-size: 0.74rem;
+      font-family: inherit;
       cursor: pointer;
     }
-    .btn-sm:hover { background: #1e293b; color: #fff; }
+    .btn-sm:hover { background: #1a2232; border-color: #475569; color: #ffffff; }
+    .btn-primary {
+      background: #16a34a;
+      border: 1px solid #22c55e;
+      color: #04120a;
+      border-radius: 6px;
+      padding: 10px 16px;
+      font-size: 0.82rem;
+      font-weight: 700;
+      font-family: inherit;
+      letter-spacing: 0.04em;
+      cursor: pointer;
+    }
+    .btn-primary:hover:not(:disabled) { background: #22c55e; }
+    .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
     .terminal-output {
       flex: 1;
-      background: #050914;
-      border: 1px solid #1e293b;
-      border-radius: 10px;
+      min-height: 360px;
+      background: #0a0d14;
+      border: 1px solid #1e2636;
+      border-radius: 8px;
       padding: 16px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.8rem;
+      font-size: 0.79rem;
       line-height: 1.55;
       overflow-y: auto;
       white-space: pre-wrap;
       color: #cbd5e1;
     }
-    .log-cmd { color: #38bdf8; }
-    .log-ok { color: #34d399; }
+    .log-cmd { color: #34d399; font-weight: 700; }
+    .log-ok { color: #4ade80; }
     .log-warn { color: #fbbf24; }
-    .log-err { color: #fb7185; }
+    .log-err { color: #f43f5e; font-weight: 700; }
     .status-box {
-      padding: 10px 12px;
-      border-radius: 8px;
-      background: #111827;
-      border: 1px solid #1e293b;
-      font-size: 0.76rem;
+      padding: 9px 11px;
+      border-radius: 6px;
+      background: #111621;
+      border: 1px solid #1f293a;
+      font-size: 0.74rem;
       color: #94a3b8;
       margin-bottom: 10px;
     }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 7, 11, 0.88);
+      backdrop-filter: blur(4px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 50;
+    }
+    .modal-backdrop.hidden { display: none; }
+    .modal-card {
+      width: 100%;
+      max-width: 480px;
+      background: #0e131b;
+      border: 1px solid #2b364d;
+      border-radius: 10px;
+      padding: 24px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+    }
+    .modal-card h2 {
+      margin: 0 0 8px;
+      font-size: 1.02rem;
+      letter-spacing: 0.08em;
+      color: #f8fafc;
+      text-transform: uppercase;
+    }
+    .modal-card p { margin: 0 0 16px; font-size: 0.78rem; color: #94a3b8; line-height: 1.45; }
+    .input-field {
+      width: 100%;
+      padding: 11px 14px;
+      border-radius: 6px;
+      border: 1px solid #263145;
+      background: #070a0f;
+      color: #f8fafc;
+      font-family: inherit;
+      font-size: 0.86rem;
+      margin-bottom: 12px;
+    }
+    .input-field:focus { outline: none; border-color: #22c55e; }
+    .error-msg {
+      color: #ff4d6d;
+      background: rgba(255, 51, 85, 0.12);
+      border: 1px solid rgba(255, 51, 85, 0.45);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-size: 0.76rem;
+      margin-bottom: 12px;
+    }
+    .error-msg.hidden { display: none; }
   </style>
 </head>
 <body>
-  <div class="warning-banner" role="alert">
-    <strong>LAB-ONLY SECURITY CONSOLE — AUTHORIZED DEMO TARGET ONLY.</strong>
-    <span>Fixed allowlisted scenarios only. No arbitrary commands, raw SQL, or external targets permitted.</span>
+  <div id="connectModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="connectModalTitle">
+    <form class="modal-card" onsubmit="submitTargetConnect(event)">
+      <h2 id="connectModalTitle">&gt; SET TARGET WEBSITE LINK</h2>
+      <p>Enter the target host URL to open a remote shell session.</p>
+      <input
+        id="targetLinkInput"
+        class="input-field"
+        type="text"
+        placeholder="http://127.0.0.1:4000"
+        autocomplete="off"
+        required
+      />
+      <div id="connectError" class="error-msg hidden"></div>
+      <div style="display:flex; justify-content:flex-end;">
+        <button id="connectSubmitBtn" type="submit" class="btn-primary">ATTACH TARGET</button>
+      </div>
+    </form>
   </div>
 
   <div class="top-bar">
-    <div>
-      <div class="title">NexusGuard Security-Lab Attack Console</div>
-      <div style="font-size: 0.78rem; color: #94a3b8;">Separate deployment simulating controlled threats against the verified demo Employee Portal</div>
+    <div class="brand">
+      <span>BLACKSHELL // EXPLOIT TERMINAL</span>
+      <span class="brand-tag">UNAUTHORIZED EXTERNAL SESSION</span>
     </div>
-    <div id="targetBadge" class="target-pill">
-      <span id="targetDot" class="dot"></span>
-      <span id="targetLabel">Checking verified target…</span>
+    <div class="pill-row">
+      <div id="targetBadge" class="target-pill">
+        <span id="targetDot" class="dot"></span>
+        <span id="targetLabel">DISCONNECTED</span>
+      </div>
+      <button type="button" class="btn-sm" onclick="openConnectModal()">Switch Target</button>
     </div>
   </div>
 
   <div class="workspace">
-    <aside class="menu-pane" aria-label="Predefined security test scenarios">
-      <div id="readinessNotice" class="status-box">Verifying target capabilities…</div>
+    <aside class="menu-pane" aria-label="Exploit payloads">
+      <div class="panel-title">Query & Exploit Payloads</div>
+      <div id="readinessNotice" class="status-box">Waiting for target connection…</div>
       <div id="scenarioMenu"></div>
     </aside>
 
-    <section class="terminal-pane" aria-label="Scenario execution terminal">
+    <section class="terminal-pane" aria-label="Attacker terminal output">
       <div class="terminal-header">
-        <div style="font-family: ui-monospace, monospace; font-size: 0.8rem; color: #94a3b8;">
-          Session: <span id="sessionLabel" style="color: #e2e8f0;">uninitialized</span>
-          &nbsp;|&nbsp; Observed IP: <span id="ipLabel" style="color: #e2e8f0;">—</span>
+        <div>
+          SHELL: <span id="terminalConnLabel" style="color:#fbbf24;">OFFLINE</span>
+          &nbsp;|&nbsp; SESSION: <span id="sessionLabel" style="color:#d1fae5;">—</span>
+          &nbsp;|&nbsp; SRC_IP: <span id="ipLabel" style="color:#d1fae5;">—</span>
         </div>
         <div class="term-actions">
-          <button type="button" class="btn-sm" onclick="refreshTarget()">Check Target Readiness</button>
-          <button type="button" class="btn-sm" onclick="newSession()">New Lab Session</button>
-          <button type="button" class="btn-sm" onclick="clearTerminal()">Clear Output</button>
+          <button type="button" class="btn-sm" onclick="newSession()">Rotate Session</button>
+          <button type="button" class="btn-sm" onclick="clearTerminal()">Clear</button>
         </div>
       </div>
 
-      <div id="terminal" class="terminal-output" aria-live="polite">Ready. Select a predefined Low, High, or Critical scenario from the left panel.</div>
+      <div id="terminal" class="terminal-output" aria-live="polite">[*] BLACKSHELL ready. Connect to a target link to initialize shell.</div>
     </section>
   </div>
 
@@ -503,16 +733,31 @@ CONSOLE_HTML = """<!DOCTYPE html>
       const m = window.location.pathname.match(new RegExp('^/(attack-console|lab|console)(?=/|$)'));
       return m ? m[0] : '';
     })();
+
+    let connectedTargetUrl = null;
+    let activeDeviceSessionId = null;
     let targetReady = false;
+    let isBlocked = false;
     let supportedIds = new Set();
     let scenarios = [];
+
+    function openConnectModal(prefillUrl) {
+      const modal = document.getElementById('connectModal');
+      const input = document.getElementById('targetLinkInput');
+      const err = document.getElementById('connectError');
+      err.classList.add('hidden');
+      err.textContent = '';
+      if (prefillUrl) input.value = prefillUrl;
+      modal.classList.remove('hidden');
+      setTimeout(() => input.focus(), 30);
+    }
 
     function appendLog(lines) {
       const term = document.getElementById('terminal');
       const block = document.createElement('div');
-      block.style.marginBottom = '14px';
-      block.style.paddingBottom = '12px';
-      block.style.borderBottom = '1px dashed #1e293b';
+      block.style.marginBottom = '12px';
+      block.style.paddingBottom = '10px';
+      block.style.borderBottom = '1px dashed #1e2636';
       for (const { cls, text } of lines) {
         const line = document.createElement('div');
         if (cls) line.className = cls;
@@ -524,28 +769,27 @@ CONSOLE_HTML = """<!DOCTYPE html>
     }
 
     function clearTerminal() {
-      document.getElementById('terminal').textContent = 'Terminal cleared. Select a predefined scenario to run.';
+      document.getElementById('terminal').textContent = connectedTargetUrl
+        ? `[*] Attached to ${connectedTargetUrl}. Awaiting query execution.`
+        : '[*] Shell offline.';
     }
 
-    async function refreshTarget() {
-      const res = await fetch(`${CONSOLE_BASE}/api/console/target-status`);
-      const data = await res.json();
-      targetReady = Boolean(data.target_ready);
-      supportedIds = new Set(data.supported_scenarios || []);
-      scenarios = data.scenarios || [];
+    function esc(val) {
+      return String(val ?? '—')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
 
-      document.getElementById('targetDot').className = 'dot ' + (targetReady ? 'ok' : 'err');
-      document.getElementById('targetLabel').textContent = `${data.target_domain} (${data.target_url})`;
-      document.getElementById('sessionLabel').textContent = data.device_session_id || 'issued on first run';
-      document.getElementById('ipLabel').textContent = data.source_ip || '—';
-
-      const notice = document.getElementById('readinessNotice');
-      if (targetReady) {
-        notice.innerHTML = `<span style="color:#34d399;font-weight:600;">Target ready.</span> Decoy engine isolated: ${data.decoy_engine_ready ? 'active' : 'initializing'}.`;
-      } else {
-        notice.innerHTML = `<span style="color:#fb7185;font-weight:600;">Target not ready:</span> ${data.reason || 'Capabilities endpoint unavailable.'}`;
-      }
-
+    function setBlockedState(reason) {
+      isBlocked = true;
+      targetReady = false;
+      document.getElementById('targetDot').className = 'dot err';
+      document.getElementById('targetLabel').textContent = 'BLOCKED (HTTP 403)';
+      document.getElementById('terminalConnLabel').textContent = 'TERMINATED';
+      document.getElementById('terminalConnLabel').style.color = '#f43f5e';
+      document.getElementById('readinessNotice').innerHTML =
+        `<span style="color:#f43f5e;font-weight:700;">ACCESS BLOCKED:</span> ${esc(reason)}`;
       renderMenu();
     }
 
@@ -553,9 +797,9 @@ CONSOLE_HTML = """<!DOCTYPE html>
       const menu = document.getElementById('scenarioMenu');
       menu.innerHTML = '';
       const groups = [
-        { sev: 'LOW', label: 'Low Severity', cls: 'sev-low' },
-        { sev: 'HIGH', label: 'High Severity', cls: 'sev-high' },
-        { sev: 'CRITICAL', label: 'Critical Severity', cls: 'sev-critical' },
+        { sev: 'LOW', label: 'Reconnaissance // LOW', cls: 'sev-low' },
+        { sev: 'HIGH', label: 'Enumeration // HIGH', cls: 'sev-high' },
+        { sev: 'CRITICAL', label: 'Exfiltration // CRITICAL', cls: 'sev-critical' },
       ];
       for (const grp of groups) {
         const items = scenarios.filter(s => s.severity === grp.sev);
@@ -566,61 +810,168 @@ CONSOLE_HTML = """<!DOCTYPE html>
         menu.appendChild(h);
 
         for (const sc of items) {
-          const enabled = targetReady && supportedIds.has(sc.id);
+          const enabled = Boolean(connectedTargetUrl) && targetReady && !isBlocked && supportedIds.has(sc.id);
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'scenario-btn';
           btn.disabled = !enabled;
           btn.onclick = () => runScenario(sc.id);
           btn.innerHTML = `
-            <div class="scenario-title">${sc.label}</div>
-            <div class="scenario-desc">${sc.description}</div>
+            <div class="scenario-title">${esc(sc.label)}</div>
+            <div class="scenario-desc">${esc(sc.description)}</div>
           `;
           menu.appendChild(btn);
         }
       }
     }
 
+    async function connectTarget(targetUrl) {
+      const submitBtn = document.getElementById('connectSubmitBtn');
+      const err = document.getElementById('connectError');
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'CONNECTING…';
+      err.classList.add('hidden');
+
+      try {
+        const res = await fetch(`${CONSOLE_BASE}/api/console/connect`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target_url: targetUrl }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 403) {
+          setBlockedState(data.detail || 'IP blocked and session revoked.');
+          throw new Error(data.detail || 'HTTP 403: IP blocked by target defense.');
+        }
+        if (!res.ok) {
+          throw new Error(data.detail || `Target unreachable (HTTP ${res.status}).`);
+        }
+
+        connectedTargetUrl = data.target_url;
+        activeDeviceSessionId = data.terminal && data.terminal.device_session_id;
+        targetReady = Boolean(data.target_ready);
+        isBlocked = false;
+        supportedIds = new Set(data.supported_scenarios || []);
+        scenarios = data.scenarios || [];
+
+        document.getElementById('targetDot').className = 'dot ' + (targetReady ? 'ok' : 'err');
+        document.getElementById('targetLabel').textContent = `TARGET: ${data.target_url}`;
+        document.getElementById('terminalConnLabel').textContent = (data.terminal && data.terminal.connected) ? 'CONNECTED' : 'ERROR';
+        document.getElementById('terminalConnLabel').style.color = (data.terminal && data.terminal.connected) ? '#22c55e' : '#f43f5e';
+        document.getElementById('sessionLabel').textContent = activeDeviceSessionId || '—';
+        document.getElementById('ipLabel').textContent = (data.terminal && data.terminal.source_ip) || '—';
+        document.getElementById('readinessNotice').innerHTML =
+          `<span style="color:#4ade80;font-weight:700;">ONLINE:</span> Shell connected. Execute a query to retrieve data.`;
+
+        renderMenu();
+        document.getElementById('connectModal').classList.add('hidden');
+
+        // Display NO target data upfront on connect — only show terminal connection status.
+        document.getElementById('terminal').textContent = '';
+        appendLog([
+          { cls: 'log-ok', text: `[+] Link established: ${data.target_url}` },
+          { cls: 'log-ok', text: `[+] Terminal CONNECTED · session=${activeDeviceSessionId} · ip=${data.terminal?.source_ip}` },
+          { cls: '', text: `[*] Awaiting query payload trigger… (0 records fetched yet)` },
+        ]);
+      } catch (e) {
+        err.textContent = e.message || 'Connection failed.';
+        err.classList.remove('hidden');
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'ATTACH TARGET';
+      }
+    }
+
+    function submitTargetConnect(event) {
+      event.preventDefault();
+      const val = (document.getElementById('targetLinkInput').value || '').trim();
+      if (!val) return;
+      connectTarget(val);
+    }
+
     async function newSession() {
-      const res = await fetch(`${CONSOLE_BASE}/api/console/session/new`, { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        appendLog([{ cls: 'log-err', text: `[error] Could not start lab session: ${data.detail || res.status}` }]);
+      if (!connectedTargetUrl) {
+        openConnectModal();
         return;
       }
+      const res = await fetch(`${CONSOLE_BASE}/api/console/session/new`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_url: connectedTargetUrl }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403) {
+        const msg = data.detail || 'Access blocked: IP and session revoked.';
+        setBlockedState(msg);
+        appendLog([{ cls: 'log-err', text: `[!] HTTP 403 FORBIDDEN — ${msg}` }]);
+        return;
+      }
+      if (!res.ok) {
+        appendLog([{ cls: 'log-err', text: `[!] Session rotation failed: ${data.detail || res.status}` }]);
+        return;
+      }
+      activeDeviceSessionId = data.device_session_id;
       document.getElementById('sessionLabel').textContent = data.device_session_id;
-      appendLog([{ cls: 'log-ok', text: `[session] Issued new target device session: ${data.device_session_id} (IP ${data.source_ip})` }]);
+      appendLog([{ cls: 'log-ok', text: `[+] New session token acquired: ${data.device_session_id}` }]);
     }
 
     async function runScenario(id) {
+      if (!connectedTargetUrl) {
+        openConnectModal();
+        return;
+      }
       const sc = scenarios.find(s => s.id === id);
-      appendLog([{ cls: 'log-cmd', text: `$ ${sc ? sc.command_preview : id}` }]);
+      appendLog([{ cls: 'log-cmd', text: `root@blackshell:~# ${sc ? sc.command_preview : id}` }]);
 
-      const res = await fetch(`${CONSOLE_BASE}/api/console/scenarios/${encodeURIComponent(id)}/run`, { method: 'POST' });
+      const res = await fetch(`${CONSOLE_BASE}/api/console/scenarios/${encodeURIComponent(id)}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          target_url: connectedTargetUrl,
+          device_session_id: activeDeviceSessionId,
+        }),
+      });
       const data = await res.json().catch(() => ({}));
+      if (res.status === 403) {
+        const msg = data.detail || 'Access denied by target security controls.';
+        setBlockedState(msg);
+        appendLog([{ cls: 'log-err', text: `[!] HTTP 403 CONNECTION TERMINATED — ${msg}` }]);
+        return;
+      }
       if (!res.ok) {
-        appendLog([{ cls: 'log-err', text: `[unavailable] ${data.detail || 'Target returned error HTTP ' + res.status}` }]);
+        appendLog([{ cls: 'log-err', text: `[!] Execution failed: ${data.detail || 'HTTP ' + res.status}` }]);
         return;
       }
 
-      document.getElementById('sessionLabel').textContent = data.device_session_id || '—';
-      const lines = [
-        { cls: 'log-warn', text: `[target] ${data.target_domain} · device_session=${data.device_session_id} · http=${data.http_status}` }
-      ];
+      activeDeviceSessionId = data.device_session_id || activeDeviceSessionId;
+      document.getElementById('sessionLabel').textContent = activeDeviceSessionId || '—';
+
       if (data.blocked) {
-        lines.push({ cls: 'log-err', text: `[CONTAINMENT ENFORCED] Request rejected by target: ${data.response.detail || 'Access blocked'}` });
-      } else {
-        const ngAccepted = data.response?.nexusguard_delivery?.accepted;
-        lines.push({
-          cls: ngAccepted ? 'log-ok' : 'log-warn',
-          text: `[telemetry] NexusGuard delivery: ${ngAccepted ? 'ACCEPTED (live event persisted)' : 'not delivered / offline'}`
-        });
-        lines.push({ cls: '', text: JSON.stringify(data.response, null, 2) });
+        const reason = data.data?.detail || 'IP blocked and session revoked.';
+        setBlockedState(reason);
+        appendLog([
+          { cls: 'log-err', text: `[!] HTTP ${data.http_status} CONNECTION TERMINATED` },
+          { cls: 'log-err', text: `[!] ${reason}` },
+        ]);
+        return;
       }
-      appendLog(lines);
+
+      appendLog([
+        { cls: 'log-ok', text: `[+] HTTP ${data.http_status} OK · session=${data.device_session_id} · payload executed` },
+        { cls: '', text: JSON.stringify(data.data, null, 2) },
+      ]);
     }
 
-    refreshTarget();
+    async function bootConsoleOnRefresh() {
+      const res = await fetch(`${CONSOLE_BASE}/api/console/target-status`);
+      const data = await res.json().catch(() => ({}));
+      scenarios = data.scenarios || [];
+      renderMenu();
+      // Prompt for target URL on every page load/refresh.
+      openConnectModal(data.suggested_target_url || '');
+    }
+
+    bootConsoleOnRefresh();
   </script>
 </body>
 </html>

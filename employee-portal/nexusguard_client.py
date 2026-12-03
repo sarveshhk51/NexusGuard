@@ -4,12 +4,36 @@ Reads NEXUSGUARD_API_KEY strictly from server env vars. Never exposes secrets to
 """
 
 from datetime import datetime, timezone
+import asyncio
 import hashlib
 import hmac
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Coroutine, Dict, Optional
 import uuid
 import httpx
+
+DEFAULT_DECOY_PROBE_PATHS = frozenset({
+    "/.env",
+    "/.git/config",
+    "/wp-login.php",
+    "/phpmyadmin",
+    "/admin/backup.sql",
+})
+
+
+def schedule_nonblocking_telemetry(coro: Coroutine[Any, Any, Any]) -> None:
+    """Dispatch an async telemetry call without blocking request handling or leaking unhandled task errors."""
+    try:
+        task = asyncio.create_task(coro)
+    except RuntimeError:
+        coro.close()
+        return
+
+    def _consume_exception(done_task: asyncio.Task[Any]) -> None:
+        if not done_task.cancelled():
+            done_task.exception()
+
+    task.add_done_callback(_consume_exception)
 
 
 class EmployeePortalNexusGuardClient:

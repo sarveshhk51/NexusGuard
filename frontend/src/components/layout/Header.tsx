@@ -136,7 +136,7 @@ export const Header: React.FC<HeaderProps> = ({
       };
     }
     if (siteHealth === 'Healthy') {
-      return { dot: 'bg-emerald-400', text: 'Site healthy' };
+      return { dot: 'bg-emerald-400', text: 'Online · Healthy' };
     }
     return { dot: 'bg-slate-400', text: 'Waiting for site' };
   };

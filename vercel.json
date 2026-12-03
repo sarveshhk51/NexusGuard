@@ -29,6 +29,12 @@
           "service": "employee-portal",
           "format": "url",
           "env": "TARGET_PORTAL_URL"
+        },
+        {
+          "type": "service",
+          "service": "nexusguard-backend",
+          "format": "url",
+          "env": "NEXUSGUARD_BACKEND_URL"
         }
       ]
     },

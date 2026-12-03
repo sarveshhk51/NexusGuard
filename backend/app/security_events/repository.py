@@ -144,15 +144,17 @@ class SecurityEventRepository:
                 q = q.filter(extra_filter)
             return q.scalar() or 0
 
+        active_statuses = [EventStatusEnum.NEW.value, EventStatusEnum.INVESTIGATING.value]
         total = _count()
-        critical = _count(SecurityEvent.severity == SeverityEnum.CRITICAL.value)
+        critical = _count(
+            (SecurityEvent.severity == SeverityEnum.CRITICAL.value)
+            & (SecurityEvent.status.in_(active_statuses))
+        )
         high = _count(SecurityEvent.severity == SeverityEnum.HIGH.value)
         medium = _count(SecurityEvent.severity == SeverityEnum.MEDIUM.value)
         low = _count(SecurityEvent.severity == SeverityEnum.LOW.value)
         decoy_interactions = _count(SecurityEvent.event_type == EventTypeEnum.DECOY_ACCESS.value)
-        active_threats = _count(
-            SecurityEvent.status.in_([EventStatusEnum.NEW.value, EventStatusEnum.INVESTIGATING.value])
-        )
+        active_threats = _count(SecurityEvent.status.in_(active_statuses))
 
         return EventMetricsSummary(
             total_events=total,

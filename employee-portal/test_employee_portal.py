@@ -326,3 +326,76 @@ def test_full_end_to_end_nexusguard_containment_and_reset(tmp_path, monkeypatch)
     finally:
         ng_app.dependency_overrides.clear()
         db.close()
+
+
+def test_decoy_probe_paths_and_auth_anomaly_middleware_nonblocking(tmp_path, monkeypatch):
+    real_db = tmp_path / "emp_probe_real.db"
+    decoy_db = tmp_path / "emp_probe_decoy.db"
+    state_db = tmp_path / "emp_probe_state.db"
+
+    monkeypatch.setattr(portal_app_mod, "REAL_DB_PATH", real_db)
+    monkeypatch.setattr(portal_app_mod, "DECOY_DB_PATH", decoy_db)
+    monkeypatch.setattr(portal_app_mod, "AUTH_STATE_DB_PATH", state_db)
+    monkeypatch.setenv("NEXUSGUARD_API_KEY", "ng_live_test_probe_secret_123456")
+    monkeypatch.setenv("NEXUSGUARD_INGEST_URL", "http://localhost:5173")
+    monkeypatch.setenv("NEXUSGUARD_SITE_DOMAIN", "127.0.0.1")
+
+    init_real_employee_database(real_db, force_recreate=True)
+    init_portal_state_db(state_db)
+    real_meta = scan_real_database_metadata(sqlite_path=real_db)
+    build_isolated_decoy_database(real_metadata=real_meta, decoy_db_path=decoy_db)
+
+    captured = []
+
+    async def _fake_heartbeat(runtime_status: str = "ok"):
+        return {"ok": True, "status": "Connected"}
+
+    async def _fake_report_event(**kwargs):
+        captured.append(kwargs)
+        return {"accepted": True}
+
+    monkeypatch.setattr(portal_app_mod.portal_state.ng_client, "send_heartbeat", _fake_heartbeat)
+    monkeypatch.setattr(portal_app_mod.portal_state.ng_client, "report_security_event", _fake_report_event)
+
+    portal_app_mod.portal_state.failed_login_attempts.clear()
+
+    with TestClient(portal_app_mod.app) as client:
+        # Normal employee portal homepage, unauthenticated session probe (/me), and single failed login do NOT trigger false threats
+        assert client.get("/").status_code == 200
+        assert client.get("/api/portal/me").status_code == 401
+        assert (
+            client.post(
+                "/api/portal/login",
+                json={"email": "nobody@northstar-demo.invalid", "password": "wrongpassword"},
+            ).status_code
+            == 401
+        )
+        assert len(captured) == 0
+
+        # Valid employee login and normal employee directory browsing do NOT trigger threats
+        assert (
+            client.post(
+                "/api/portal/login",
+                json={"email": "alex.chen@northstar-demo.invalid", "password": "DemoEmpPass!2026"},
+            ).status_code
+            == 200
+        )
+        assert client.get("/api/portal/employees").status_code == 200
+        assert client.get("/api/portal/departments").status_code == 200
+        assert client.post("/api/portal/logout").status_code == 200
+        assert len(captured) == 0
+
+        # Decoy probe paths and direct unauthorized data-API probes ARE detected
+        for probe_path in ("/.env", "/.git/config", "/wp-login.php", "/phpmyadmin", "/admin/backup.sql"):
+            resp = client.get(probe_path)
+            assert resp.status_code == 404
+
+        assert client.get("/api/portal/employees").status_code == 401
+        assert client.get("/api/portal/payroll").status_code == 401
+
+    decoy_events = [e for e in captured if e["event_type"] == "DECOY_ACCESS"]
+    auth_events = [e for e in captured if e["event_type"] == "AUTHENTICATION_ANOMALY"]
+    assert len(decoy_events) == 5
+    assert all(e["severity"] == "CRITICAL" and e["status_code"] == 404 for e in decoy_events)
+    assert len(auth_events) == 2
+    assert all(e["severity"] == "MEDIUM" and e["status_code"] == 401 for e in auth_events)

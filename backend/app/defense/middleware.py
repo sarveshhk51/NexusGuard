@@ -19,6 +19,7 @@ WHITELIST_PATHS = {
     "/api/health",
     "/api/auth/",
     "/api/ingest/",
+    "/api/lab/",
     "/api/defense/unblock",
     "/api/defense/simulate-attack",
     "/api/defense/blocked-ips",

@@ -10,7 +10,7 @@ import {
   CheckCircle2
 } from 'lucide-react';
 import { MetricCardData, MonitoredSite } from '../../types/soc';
-import { evaluateHeartbeatState, formatRelativeTime } from '../../utils/formatters';
+import { evaluateHeartbeatState, formatRelativeTime, parseUtcDate } from '../../utils/formatters';
 
 interface SecurityPostureCardProps {
   metrics: MetricCardData[];
@@ -21,6 +21,9 @@ interface SecurityPostureCardProps {
   onOpenOnboarding: () => void;
   onInspectTargets: () => void;
   onToggleIncident?: (confirmed: boolean) => void;
+  onMarkHealthy?: () => void;
+  markingHealthy?: boolean;
+  activeBlockedCount?: number;
 }
 
 export const SecurityPostureCard: React.FC<SecurityPostureCardProps> = ({
@@ -31,7 +34,10 @@ export const SecurityPostureCard: React.FC<SecurityPostureCardProps> = ({
   onReviewCriticalAlerts,
   onOpenOnboarding,
   onInspectTargets,
-  onToggleIncident
+  onToggleIncident,
+  onMarkHealthy,
+  markingHealthy = false,
+  activeBlockedCount = 0,
 }) => {
   const activeThreats = Number(metrics.find(m => m.id === 'active-threats')?.value ?? 0);
   const criticalAlerts = Number(metrics.find(m => m.id === 'critical-alerts')?.value ?? 0);
@@ -97,7 +103,7 @@ export const SecurityPostureCard: React.FC<SecurityPostureCardProps> = ({
           iconWrap: 'bg-emerald-950/60 border-emerald-800/60 text-emerald-300',
           icon: ShieldCheck,
           pill: 'bg-emerald-950/70 text-emerald-200 border-emerald-800/70',
-          title: 'Healthy',
+          title: 'Online · Healthy',
           summary: `Verified heartbeat active for ${selectedSite?.domain}. No active attack conditions detected.`,
           ctaLabel: 'View site details',
           ctaClass: 'bg-soc-elevated hover:bg-slate-700 text-slate-100 border border-soc-border-strong',
@@ -172,7 +178,7 @@ export const SecurityPostureCard: React.FC<SecurityPostureCardProps> = ({
               <p className="text-xs text-slate-400 font-mono">
                 Last heartbeat:{' '}
                 {selectedSite.last_heartbeat_at
-                  ? `${formatRelativeTime(selectedSite.last_heartbeat_at)} (${new Date(
+                  ? `${formatRelativeTime(selectedSite.last_heartbeat_at)} (${parseUtcDate(
                       selectedSite.last_heartbeat_at
                     ).toLocaleTimeString()})`
                   : 'Waiting for production connection'}
@@ -201,6 +207,26 @@ export const SecurityPostureCard: React.FC<SecurityPostureCardProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {selectedSite &&
+              isConnected &&
+              onMarkHealthy &&
+              activeBlockedCount > 0 &&
+              (health === 'Under attack' ||
+                health === 'Incident confirmed' ||
+                health === 'Degraded' ||
+                activeThreats > 0 ||
+                criticalAlerts > 0) && (
+                <button
+                  type="button"
+                  disabled={markingHealthy}
+                  onClick={onMarkHealthy}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white border border-emerald-400/60 cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{markingHealthy ? 'Restoring Healthy...' : 'Mark as Healthy'}</span>
+                </button>
+              )}
+
             {selectedSite && isConnected && onToggleIncident && (
               <button
                 type="button"

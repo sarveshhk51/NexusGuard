@@ -363,7 +363,7 @@ async def ingest_website_event(
 
     svc = SecurityEventService(db)
     alert_rec = None
-    if new_event.severity in (SeverityEnum.CRITICAL.value, SeverityEnum.HIGH.value):
+    if new_event.event_type != EventTypeEnum.SYSTEM_EVENT.value:
         alert_rec = svc.repo.create_alert(
             event_id=new_event.id,
             severity=new_event.severity,
@@ -372,8 +372,7 @@ async def ingest_website_event(
         )
 
     site.last_event_at = now
-    if site.last_heartbeat_at is None:
-        site.last_heartbeat_at = now
+    site.last_heartbeat_at = now
     site.onboarding_state = "connected"
     site.deployment_confirmed = True
     db.commit()

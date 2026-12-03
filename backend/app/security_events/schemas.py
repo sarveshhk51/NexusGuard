@@ -3,10 +3,18 @@ Pydantic Schemas for Security Events, Alerts, and WebSocket Payloads.
 NexusGuard Person 3 — Contracts for REST API and WebSocket communication.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, List, Generic, TypeVar, Dict, Any
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.security_events.models import SeverityEnum, EventTypeEnum, EventStatusEnum
+
+
+def _ensure_utc(v: Optional[datetime]) -> Optional[datetime]:
+    if v is None:
+        return None
+    if v.tzinfo is None:
+        return v.replace(tzinfo=timezone.utc)
+    return v.astimezone(timezone.utc)
 
 T = TypeVar("T")
 
@@ -52,6 +60,11 @@ class SecurityEventResponse(SecurityEventBase):
     timestamp: datetime
     created_at: datetime
 
+    @field_validator("timestamp", "created_at", mode="after")
+    @classmethod
+    def _normalize_utc(cls, v: datetime) -> datetime:
+        return _ensure_utc(v)  # type: ignore[return-value]
+
     model_config = ConfigDict(from_attributes=True)
 
 
@@ -73,6 +86,11 @@ class AlertResponse(BaseModel):
     resolved_at: Optional[datetime] = None
     assigned_user_id: Optional[int] = None
     event: Optional[SecurityEventResponse] = None
+
+    @field_validator("created_at", "acknowledged_at", "resolved_at", mode="after")
+    @classmethod
+    def _normalize_alert_utc(cls, v: Optional[datetime]) -> Optional[datetime]:
+        return _ensure_utc(v)
 
     model_config = ConfigDict(from_attributes=True)
 

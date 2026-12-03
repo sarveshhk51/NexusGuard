@@ -451,6 +451,83 @@ def set_site_incident(
     return service.serialize_site(site)
 
 
+@router.post("/{site_id}/mark-healthy", summary="Resolve active threats/alerts and restore website health to Healthy")
+async def mark_site_healthy(
+    site_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.onboarding.health import compute_site_health
+    from app.security_events.models import Alert, EventStatusEnum, SecurityEvent
+
+    service = OnboardingService(db)
+    site = service.get_site(site_id, current_user.tenant_id)
+    if not site:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Site not found.")
+
+    now = datetime.now(timezone.utc)
+    open_statuses = [EventStatusEnum.NEW.value, EventStatusEnum.INVESTIGATING.value]
+
+    open_events = (
+        db.query(SecurityEvent)
+        .filter(
+            SecurityEvent.tenant_id == site.tenant_id,
+            SecurityEvent.site_id == site.id,
+            SecurityEvent.status.in_(open_statuses),
+        )
+        .all()
+    )
+    event_ids = [e.id for e in open_events]
+    for ev in open_events:
+        ev.status = EventStatusEnum.RESOLVED.value
+
+    resolved_alerts = 0
+    if event_ids:
+        open_alerts = (
+            db.query(Alert)
+            .filter(
+                Alert.tenant_id == site.tenant_id,
+                Alert.event_id.in_(event_ids),
+                Alert.status.in_(open_statuses),
+            )
+            .all()
+        )
+        for al in open_alerts:
+            al.status = EventStatusEnum.RESOLVED.value
+            al.resolved_at = now
+        resolved_alerts = len(open_alerts)
+
+    site.incident_confirmed = False
+    site.incident_note = None
+    site.last_error = None
+    if site.last_heartbeat_at is not None:
+        site.health_status = "Healthy"
+    site.health_status = compute_site_health(site, db, now=now)
+
+    service.record_audit(
+        tenant_id=site.tenant_id,
+        user_id=current_user.id,
+        site_id=site.id,
+        action="SITE_MARKED_HEALTHY",
+        detail=f"site={site.domain} resolved_events={len(open_events)} resolved_alerts={resolved_alerts} status={site.health_status}",
+    )
+    db.commit()
+    db.refresh(site)
+
+    serialized = service.serialize_site(site)
+    await ws_manager.broadcast_json(
+        {"type": "site_status", "site": serialized},
+        tenant_id=site.tenant_id,
+        site_id=site.id,
+    )
+    return {
+        "status": "healthy" if serialized["health_status"] == "Healthy" else "updated",
+        "resolved_events": len(open_events),
+        "resolved_alerts": resolved_alerts,
+        "site": serialized,
+    }
+
+
 @router.post(
     "/{site_id}/reset-attack-data",
     summary="Reset only attack-generated test telemetry, lab sessions, and test blocks for an authorized demo site",

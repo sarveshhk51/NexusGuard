@@ -75,6 +75,8 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
   const onSchemaUpdatedRef = useRef(onSchemaUpdated);
   const onSiteDeletedRef = useRef(onSiteDeleted);
   const wsOpenRef = useRef(false);
+  const knownEventIdsRef = useRef<Set<string>>(new Set());
+  const initialLoadedRef = useRef(false);
   onSiteStatusRef.current = onSiteStatusUpdate;
   onEventReceivedRef.current = onEventReceived;
   onSecurityEventRef.current = onSecurityEvent;
@@ -93,7 +95,13 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
       }
       const data = await response.json();
       if (data && Array.isArray(data.items)) {
-        const mapped = data.items.map((item: any) => mapApiEventToSecurityEvent(item, false));
+        const mapped: SecurityEvent[] = data.items.map((item: any) => mapApiEventToSecurityEvent(item, false));
+        const newlyObserved = initialLoadedRef.current
+          ? mapped.filter(evt => !knownEventIdsRef.current.has(evt.id))
+          : [];
+        knownEventIdsRef.current = new Set(mapped.map(evt => evt.id));
+        initialLoadedRef.current = true;
+
         setEvents(mapped);
         if (mapped.length > 0 && mapped[0].timestamp) {
           setLastUpdatedAt(mapped[0].timestamp);
@@ -101,6 +109,11 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
         // Only treat telemetry stream as current if the live WebSocket is actually open
         setIsStale(!wsOpenRef.current);
         setError(null);
+
+        if (newlyObserved.length > 0) {
+          onEventReceivedRef.current?.();
+          onSecurityEventRef.current?.(newlyObserved[0]);
+        }
       }
     } catch {
       setIsStale(true);
@@ -109,8 +122,21 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
   }, [enabled, siteId]);
 
   useEffect(() => {
+    initialLoadedRef.current = false;
+    knownEventIdsRef.current.clear();
     fetchRealEvents();
   }, [fetchRealEvents]);
+
+  // Low-latency fallback polling only when WebSocket is unavailable
+  useEffect(() => {
+    if (!enabled || isPaused) return;
+    const pollTimer = setInterval(() => {
+      if (!wsOpenRef.current) {
+        fetchRealEvents();
+      }
+    }, 2500);
+    return () => clearInterval(pollTimer);
+  }, [enabled, isPaused, fetchRealEvents]);
 
   // Real authenticated WebSocket connection (no random or simulated fallback events)
   useEffect(() => {
@@ -183,6 +209,7 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
               if (siteId && incoming.siteId && incoming.siteId !== siteId) {
                 return;
               }
+              knownEventIdsRef.current.add(incoming.id);
               setEvents(prev => {
                 const deduped = prev.filter(e => e.id !== incoming.id);
                 return [incoming, ...deduped.slice(0, 49)];

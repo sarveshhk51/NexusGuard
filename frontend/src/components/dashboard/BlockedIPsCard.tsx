@@ -8,7 +8,7 @@ import {
   ChevronRight
 } from 'lucide-react';
 import { apiFetch } from '../../utils/apiConfig';
-import { formatRelativeTime } from '../../utils/formatters';
+import { formatRelativeTime, parseUtcDate } from '../../utils/formatters';
 
 interface BlockedIPRecord {
   id: number;
@@ -28,9 +28,15 @@ interface BlockedIPRecord {
 
 interface BlockedIPsCardProps {
   isSiteConnected?: boolean;
+  refreshTrigger?: number;
+  onUnblocked?: () => void;
 }
 
-export const BlockedIPsCard: React.FC<BlockedIPsCardProps> = ({ isSiteConnected = false }) => {
+export const BlockedIPsCard: React.FC<BlockedIPsCardProps> = ({
+  isSiteConnected = false,
+  refreshTrigger = 0,
+  onUnblocked,
+}) => {
   const [blockedIPs, setBlockedIPs] = useState<BlockedIPRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [unblockingIp, setUnblockingIp] = useState<string | null>(null);
@@ -56,15 +62,16 @@ export const BlockedIPsCard: React.FC<BlockedIPsCardProps> = ({ isSiteConnected 
     fetchBlockedIPs();
     const interval = setInterval(fetchBlockedIPs, 6000);
     return () => clearInterval(interval);
-  }, []);
+  }, [refreshTrigger]);
 
   const handleUnblock = async (ip: string) => {
     try {
       setUnblockingIp(ip);
-      const res = await apiFetch(`/api/defense/unblock/${ip}`, { method: 'POST' });
+      const res = await apiFetch(`/api/defense/unblock/${encodeURIComponent(ip)}`, { method: 'POST' });
       if (res.ok) {
         setBlockedIPs(prev => prev.filter(item => item.ip_address !== ip));
         setConfirmingIp(null);
+        onUnblocked?.();
       }
     } catch (e) {
       console.error(e);
@@ -162,7 +169,7 @@ export const BlockedIPsCard: React.FC<BlockedIPsCardProps> = ({ isSiteConnected 
                           </span>
                           <span
                             className="soc-meta-mono text-slate-400"
-                            title={new Date(record.blocked_at).toLocaleString()}
+                            title={parseUtcDate(record.blocked_at).toLocaleString()}
                           >
                             {formatRelativeTime(record.blocked_at)}
                           </span>
@@ -196,7 +203,7 @@ export const BlockedIPsCard: React.FC<BlockedIPsCardProps> = ({ isSiteConnected 
                     {showAllDetails && (
                       <div className="space-y-1.5 pt-1">
                         <div className="text-xs font-mono text-slate-400">
-                          Blocked at: {new Date(record.blocked_at).toLocaleString()}
+                          Blocked at: {parseUtcDate(record.blocked_at).toLocaleString()}
                         </div>
                         {record.query_snippet && (
                           <div className="px-2.5 py-1.5 rounded-md bg-soc-sidebar border border-soc-border text-xs font-mono text-amber-200 overflow-x-auto">

@@ -13,6 +13,7 @@ from app.auth.provision import bootstrap_admin_from_env
 from app.auth.router import router as auth_router
 from app.onboarding.router import router as sites_router
 from app.onboarding.ingest_router import router as ingest_router
+from app.onboarding.lab_router import router as lab_router
 from app.api.schema_intelligence import router as schema_router
 from app.api.deception import router as deception_router
 from app.security_events.router import router as security_events_router
@@ -70,6 +71,7 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(sites_router)
 app.include_router(ingest_router)
+app.include_router(lab_router)
 app.include_router(schema_router)
 app.include_router(deception_router)
 app.include_router(security_events_router)

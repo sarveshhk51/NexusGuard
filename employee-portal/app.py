@@ -27,7 +27,11 @@ from decoy_engine import (
     query_decoy_salary_records,
     scan_real_database_metadata,
 )
-from nexusguard_client import EmployeePortalNexusGuardClient
+from nexusguard_client import (
+    DEFAULT_DECOY_PROBE_PATHS,
+    EmployeePortalNexusGuardClient,
+    schedule_nonblocking_telemetry,
+)
 from portal_db import (
     AUTH_STATE_DB_PATH,
     REAL_DB_PATH,
@@ -74,9 +78,17 @@ class PortalState:
     def __init__(self) -> None:
         self.ng_client = EmployeePortalNexusGuardClient()
         self.seen_nonces: Dict[str, float] = {}
+        self.failed_login_attempts: Dict[str, List[float]] = {}
 
 
+_last_activity_heartbeat_at: float = 0.0
 portal_state = PortalState()
+
+PROTECTED_PORTAL_DATA_PATHS = frozenset({
+    "/api/portal/employees",
+    "/api/portal/departments",
+    "/api/portal/payroll",
+})
 
 
 def _client_ip(request: Request) -> str:
@@ -148,12 +160,12 @@ async def _sync_real_and_decoy_schemas(*, force: bool = False) -> Dict[str, Any]
 async def _background_heartbeat_loop() -> None:
     backoff_seconds = 0
     while True:
-        await asyncio.sleep(45)
+        await asyncio.sleep(20)
         if portal_state.ng_client.is_configured():
             await portal_state.ng_client.send_heartbeat("ok")
             if portal_state.ng_client.schema_scan_authorized:
                 if backoff_seconds > 0:
-                    backoff_seconds = max(0, backoff_seconds - 45)
+                    backoff_seconds = max(0, backoff_seconds - 20)
                     continue
                 res = await _sync_real_and_decoy_schemas(force=False)
                 if not res.get("ok"):
@@ -199,6 +211,76 @@ app = FastAPI(
 )
 
 
+@app.middleware("http")
+async def nexusguard_security_middleware(request: Request, call_next):
+    """Non-blockingly report decoy probe paths and unauthorized 401/403 responses to NexusGuard."""
+    req_path = (request.url.path or "/").lower()
+    raw_request_path = request.url.path or "/"
+    client_ip = _client_ip(request)
+    user_agent = (request.headers.get("user-agent") or "")[:250] or None
+    is_decoy_probe = req_path in DEFAULT_DECOY_PROBE_PATHS
+
+    if is_decoy_probe and portal_state.ng_client.is_configured():
+        schedule_nonblocking_telemetry(
+            portal_state.ng_client.report_security_event(
+                event_type="DECOY_ACCESS",
+                severity="CRITICAL",
+                source_ip=client_ip,
+                http_method=request.method,
+                request_path=raw_request_path,
+                status_code=404,
+                detection_reason=f"Server-side decoy route probe detected on {req_path}",
+                metadata={"user_agent": user_agent} if user_agent else None,
+            )
+        )
+
+    response = await call_next(request)
+
+    if portal_state.ng_client.is_configured():
+        global _last_activity_heartbeat_at
+        now_mono = time.monotonic()
+        if (
+            now_mono - _last_activity_heartbeat_at >= 5.0
+            and not req_path.startswith("/api/nexusguard/")
+        ):
+            _last_activity_heartbeat_at = now_mono
+            schedule_nonblocking_telemetry(portal_state.ng_client.send_heartbeat("ok"))
+        if response.status_code in (401, 403) and req_path in PROTECTED_PORTAL_DATA_PATHS:
+            schedule_nonblocking_telemetry(
+                portal_state.ng_client.report_security_event(
+                    event_type="AUTHENTICATION_ANOMALY",
+                    severity="HIGH" if response.status_code == 403 else "MEDIUM",
+                    source_ip=client_ip,
+                    http_method=request.method,
+                    request_path=raw_request_path,
+                    status_code=response.status_code,
+                    detection_reason=f"Unauthorized HTTP {response.status_code} access attempt on {req_path}",
+                    metadata={"user_agent": user_agent} if user_agent else None,
+                )
+            )
+        elif req_path == "/api/portal/login" and response.status_code == 401:
+            now_ts = time.time()
+            recent = [t for t in portal_state.failed_login_attempts.get(client_ip, []) if now_ts - t <= 60.0]
+            recent.append(now_ts)
+            portal_state.failed_login_attempts[client_ip] = recent
+            if len(recent) >= 5:
+                portal_state.failed_login_attempts[client_ip] = []
+                schedule_nonblocking_telemetry(
+                    portal_state.ng_client.report_security_event(
+                        event_type="AUTHENTICATION_ANOMALY",
+                        severity="HIGH",
+                        source_ip=client_ip,
+                        http_method=request.method,
+                        request_path=raw_request_path,
+                        status_code=401,
+                        detection_reason=f"Repeated login brute-force attempt detected from {client_ip}",
+                        metadata={"user_agent": user_agent} if user_agent else None,
+                    )
+                )
+
+    return response
+
+
 class _PrefixNormalizerMiddleware:
     """Allow this service to run at '/' or under a mounted Vercel path prefix (e.g. '/demo')."""
 
@@ -239,6 +321,7 @@ class ScenarioExecuteRequest(BaseModel):
     device_session_id: Optional[str] = None
     source_ip: Optional[str] = None
     authorized_by: str = "security-lab-console"
+    decoy_only: bool = True
 
 
 class ContainmentEnforceRequest(BaseModel):
@@ -291,10 +374,27 @@ def portal_health():
     return {"status": "ok", "service": "Northstar Employee Portal"}
 
 
+def _assert_ip_not_blocked(ip: str) -> None:
+    from portal_db import get_state_conn
+    conn = get_state_conn(AUTH_STATE_DB_PATH)
+    try:
+        blk = conn.execute(
+            "SELECT reason FROM portal_blocked_ips WHERE ip_address = ?", (ip,)
+        ).fetchone()
+        if blk:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Access blocked for IP {ip}: {blk['reason']}",
+            )
+    finally:
+        conn.close()
+
+
 @app.post("/api/portal/login")
 def portal_login(payload: LoginRequest, request: Request, response: Response):
     _ensure_databases_initialized()
     ip = _client_ip(request)
+    _assert_ip_not_blocked(ip)
     user = authenticate_portal_user(payload.email, payload.password, state_path=AUTH_STATE_DB_PATH)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid email or password.")
@@ -406,6 +506,7 @@ def issue_lab_session(payload: LabSessionRequest, request: Request):
     _ensure_databases_initialized()
     _verify_hmac_headers(request, payload.site_domain)
     ip = payload.source_ip or _client_ip(request)
+    _assert_ip_not_blocked(ip)
     sess = create_portal_session(
         user_email=f"{payload.label}@lab-session.invalid",
         role="lab_operator",
@@ -420,6 +521,36 @@ def issue_lab_session(payload: LabSessionRequest, request: Request):
     }
 
 
+@app.get("/api/nexusguard/decoy-inspect")
+def inspect_decoy_database(request: Request):
+    """Return isolated nexusguard_decoy metadata and synthetic decoy rows only (never touches real DB)."""
+    _ensure_databases_initialized()
+    _verify_hmac_headers(request)
+    decoy_meta = introspect_decoy_metadata(decoy_db_path=DECOY_DB_PATH)
+    sample_records = query_decoy_salary_records(decoy_db_path=DECOY_DB_PATH)
+    tables_out = []
+    for schema_grp in decoy_meta.get("schemas", []):
+        for tbl in schema_grp.get("tables", []):
+            tables_out.append(
+                {
+                    "schema": "nexusguard_decoy",
+                    "table_name": tbl["table_name"],
+                    "column_count": len(tbl.get("columns", [])),
+                    "columns": [c["name"] for c in tbl.get("columns", [])],
+                }
+            )
+    return {
+        "accessible_database": "nexusguard_decoy",
+        "decoy_only_enforced": True,
+        "real_database_isolated": True,
+        "engine": decoy_meta["engine"],
+        "database_name": "nexusguard_decoy",
+        "schema_fingerprint": decoy_meta["schema_fingerprint"],
+        "tables": tables_out,
+        "sample_records": sample_records[:5],
+    }
+
+
 async def _run_fixed_scenario(
     *,
     scenario_id: str,
@@ -427,6 +558,7 @@ async def _run_fixed_scenario(
     source_ip: str,
     device_session_id: Optional[str],
     authorized_by: str,
+    decoy_only: bool = True,
 ) -> Dict[str, Any]:
     if scenario_id not in FIXED_SCENARIOS:
         raise HTTPException(status_code=400, detail=f"Scenario '{scenario_id}' is not in the fixed allowlist.")
@@ -455,72 +587,93 @@ async def _run_fixed_scenario(
 
     await _sync_real_and_decoy_schemas(force=False)
 
+    is_external_attack = (authorized_by == "external-attacker-console")
+    is_auth_test = not is_external_attack
+
     if scenario_id == "low_discovery_probe":
+        decoy_meta = introspect_decoy_metadata(decoy_db_path=DECOY_DB_PATH)
+        decoy_tables = [t["table_name"] for s in decoy_meta["schemas"] for t in s["tables"]]
         ng_res = await portal_state.ng_client.report_security_event(
             event_type="SUSPICIOUS_QUERY",
             severity="LOW",
             source_ip=source_ip,
             http_method="GET",
-            request_path="/api/nexusguard/scenarios/low_discovery_probe",
+            request_path="/api/portal/departments",
             status_code=200,
-            schema_name="main",
+            schema_name="nexusguard_decoy",
             table_name="departments",
             device_session_id=device_session_id,
-            detection_reason=f"[AUTHORIZED LAB SCENARIO: LOW] Controlled route & catalog discovery initiated by {authorized_by}.",
-            payload_snippet="GET /api/portal/departments (metadata discovery simulation)",
+            detection_reason=(
+                f"External reconnaissance probe against catalog endpoints on {site_domain}."
+                if is_external_attack
+                else f"[AUTHORIZED LAB SCENARIO: LOW][DECOY] Controlled route & decoy catalog discovery initiated by {authorized_by}."
+            ),
+            payload_snippet="GET /api/portal/departments (endpoint discovery)",
             metadata={
-                "is_authorized_test": True,
+                "is_authorized_test": is_auth_test,
                 "attack_generated": True,
+                "is_decoy": True,
                 "scenario_id": scenario_id,
-                "schema_kind": "real",
+                "schema_kind": "decoy",
+                "database": "nexusguard_decoy",
             },
         )
         return {
             "status": "executed",
             "scenario_id": scenario_id,
             "severity": "LOW",
-            "authorized_test": True,
+            "authorized_test": is_auth_test,
+            "is_decoy": True,
+            "accessible_database": "nexusguard_decoy",
             "device_session_id": device_session_id,
             "source_ip": source_ip,
             "result_kind": "metadata_discovery",
-            "metadata": {"tables": ["departments", "employees", "salaries", "payroll_runs"]},
+            "metadata": {"tables": decoy_tables},
             "nexusguard_delivery": ng_res,
         }
 
     if scenario_id == "high_repeated_schema_access":
-        real_meta = scan_real_database_metadata(sqlite_path=REAL_DB_PATH)
-        tables = [t["table_name"] for s in real_meta["schemas"] for t in s["tables"]]
+        decoy_meta = introspect_decoy_metadata(decoy_db_path=DECOY_DB_PATH)
+        tables = [t["table_name"] for s in decoy_meta["schemas"] for t in s["tables"]]
         ng_res = await portal_state.ng_client.report_security_event(
             event_type="SCHEMA_ENUMERATION",
             severity="HIGH",
             source_ip=source_ip,
             http_method="POST",
-            request_path="/api/nexusguard/scenarios/high_repeated_schema_access",
+            request_path="/api/portal/employees/schema",
             status_code=403,
-            schema_name="main",
+            schema_name="nexusguard_decoy",
             table_name="employees",
             device_session_id=device_session_id,
-            detection_reason=f"[AUTHORIZED LAB SCENARIO: HIGH] Repeated unauthorized schema-metadata inspection burst (3 probes in 2s) on {site_domain}.",
-            payload_snippet="SELECT name FROM sqlite_master WHERE type='table' [BURST x3 - metadata only]",
+            detection_reason=(
+                f"Repeated unauthorized schema-metadata enumeration burst (3 probes in 2s) detected on {site_domain}."
+                if is_external_attack
+                else f"[AUTHORIZED LAB SCENARIO: HIGH][DECOY] Repeated unauthorized schema-metadata inspection burst (3 probes in 2s) on {site_domain} routed to nexusguard_decoy."
+            ),
+            payload_snippet="SELECT name FROM sqlite_master WHERE type='table' [BURST x3]",
             metadata={
-                "is_authorized_test": True,
+                "is_authorized_test": is_auth_test,
                 "attack_generated": True,
+                "is_decoy": True,
                 "scenario_id": scenario_id,
-                "schema_kind": "real",
+                "schema_kind": "decoy",
+                "database": "nexusguard_decoy",
             },
         )
         return {
             "status": "executed",
             "scenario_id": scenario_id,
             "severity": "HIGH",
-            "authorized_test": True,
+            "authorized_test": is_auth_test,
+            "is_decoy": True,
+            "accessible_database": "nexusguard_decoy",
             "device_session_id": device_session_id,
             "source_ip": source_ip,
-            "result_kind": "schema_metadata_only",
+            "result_kind": "schema_metadata",
             "metadata": {
-                "engine": real_meta["engine"],
+                "engine": decoy_meta["engine"],
                 "tables_probed": tables,
-                "rows_returned": 0,
+                "schemas": decoy_meta["schemas"],
             },
             "nexusguard_delivery": ng_res,
         }
@@ -534,15 +687,19 @@ async def _run_fixed_scenario(
             severity="CRITICAL",
             source_ip=source_ip,
             http_method="POST",
-            request_path="/api/nexusguard/scenarios/critical_decoy_salary_access",
+            request_path="/api/portal/salaries/export",
             status_code=200,
             schema_name="nexusguard_decoy",
             table_name="salaries",
             device_session_id=device_session_id,
-            detection_reason=f"[AUTHORIZED LAB SCENARIO: CRITICAL][DECOY] Unauthorized salary lookup routed to isolated decoy DB (interaction #{counter}).",
-            payload_snippet="SELECT employee_code, base_salary_usd FROM salaries -- ROUTED TO ISOLATED DECOY DB",
+            detection_reason=(
+                f"Unauthorized bulk salary table exfiltration attempt intercepted by decoy trap on {site_domain} (hit #{counter})."
+                if is_external_attack
+                else f"[AUTHORIZED LAB SCENARIO: CRITICAL][DECOY] Unauthorized salary lookup routed to isolated decoy DB (interaction #{counter})."
+            ),
+            payload_snippet="SELECT employee_code, full_name, base_salary_usd, bonus_usd FROM salaries;",
             metadata={
-                "is_authorized_test": True,
+                "is_authorized_test": is_auth_test,
                 "attack_generated": True,
                 "is_decoy": True,
                 "scenario_id": scenario_id,
@@ -554,36 +711,51 @@ async def _run_fixed_scenario(
             "status": "executed",
             "scenario_id": scenario_id,
             "severity": "CRITICAL",
-            "authorized_test": True,
+            "authorized_test": is_auth_test,
             "is_decoy": True,
             "device_session_id": device_session_id,
             "source_ip": source_ip,
-            "result_kind": "fabricated_decoy_records",
-            "decoy_notice": "FABRICATED DECOY DATA ONLY — zero real employee or salary records accessed.",
+            "result_kind": "query_rows",
             "records": decoy_rows,
             "nexusguard_delivery": ng_res,
         }
 
-    # critical_schema_enumeration -> schema metadata ONLY (zero rows)
-    real_meta = scan_real_database_metadata(sqlite_path=REAL_DB_PATH)
-    tables = [t["table_name"] for s in real_meta["schemas"] for t in s["tables"]]
+    # critical_schema_enumeration -> isolated decoy schema metadata ONLY when decoy_only=True
+    target_meta = (
+        introspect_decoy_metadata(decoy_db_path=DECOY_DB_PATH)
+        if decoy_only
+        else scan_real_database_metadata(sqlite_path=REAL_DB_PATH)
+    )
+    affected_schema = "nexusguard_decoy" if decoy_only else "main"
+    schema_kind = "decoy" if decoy_only else "real"
+    tables = [t["table_name"] for s in target_meta["schemas"] for t in s["tables"]]
     ng_res = await portal_state.ng_client.report_security_event(
         event_type="SCHEMA_ENUMERATION",
         severity="CRITICAL",
         source_ip=source_ip,
         http_method="POST",
-        request_path="/api/nexusguard/scenarios/critical_schema_enumeration",
+        request_path="/api/portal/admin/schema-dump",
         status_code=200,
-        schema_name="main",
+        schema_name=affected_schema,
         table_name="salaries",
         device_session_id=device_session_id,
-        detection_reason=f"[AUTHORIZED LAB SCENARIO: CRITICAL] System-catalog schema enumeration triggered against {site_domain} (metadata only).",
-        payload_snippet="SELECT name, sql FROM sqlite_master WHERE type='table' (metadata-only authorized test)",
+        detection_reason=(
+            f"Critical system-catalog schema enumeration attack intercepted on {site_domain}."
+            if is_external_attack
+            else (
+                f"[AUTHORIZED LAB SCENARIO: CRITICAL][DECOY] System-catalog schema enumeration triggered against {site_domain} (routed to nexusguard_decoy)."
+                if decoy_only
+                else f"[AUTHORIZED LAB SCENARIO: CRITICAL] System-catalog schema enumeration triggered against {site_domain} (metadata only)."
+            )
+        ),
+        payload_snippet="SELECT name, sql FROM sqlite_master WHERE type='table';",
         metadata={
-            "is_authorized_test": True,
+            "is_authorized_test": is_auth_test,
             "attack_generated": True,
+            "is_decoy": decoy_only,
             "scenario_id": scenario_id,
-            "schema_kind": "real",
+            "schema_kind": schema_kind,
+            "database": affected_schema,
             "tables_discovered_count": len(tables),
         },
     )
@@ -591,15 +763,17 @@ async def _run_fixed_scenario(
         "status": "executed",
         "scenario_id": scenario_id,
         "severity": "CRITICAL",
-        "authorized_test": True,
-        "engine": real_meta["engine"],
+        "authorized_test": is_auth_test,
+        "is_decoy": decoy_only,
+        "accessible_database": affected_schema,
+        "engine": target_meta["engine"],
         "tables_inspected": tables,
-        "schemas": real_meta["schemas"],
-        "affected_schema": "main",
+        "schemas": target_meta["schemas"],
+        "affected_schema": affected_schema,
         "affected_table": "salaries",
         "device_session_id": device_session_id,
         "source_ip": source_ip,
-        "result_kind": "schema_metadata_only",
+        "result_kind": "schema_dump",
         "nexusguard_delivery": ng_res,
     }
 
@@ -615,6 +789,7 @@ async def execute_scenario_endpoint(payload: ScenarioExecuteRequest, request: Re
         source_ip=ip,
         device_session_id=payload.device_session_id,
         authorized_by=payload.authorized_by,
+        decoy_only=payload.decoy_only,
     )
 
 
@@ -629,6 +804,7 @@ async def legacy_phase1_schema_enum_endpoint(request: Request):
         source_ip=_client_ip(request),
         device_session_id=body.get("device_session_id"),
         authorized_by=body.get("authorized_by", "workspace-admin"),
+        decoy_only=False,
     )
 
 

@@ -60,7 +60,9 @@ const AuthenticatedAppShell: React.FC = () => {
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
   const [schemaVersion, setSchemaVersion] = useState(0);
   const [eventVersion, setEventVersion] = useState(0);
+  const [activeBlockedCount, setActiveBlockedCount] = useState(0);
   const [criticalAlertModalEvent, setCriticalAlertModalEvent] = useState<SecurityEvent | null>(null);
+  const [markingHealthy, setMarkingHealthy] = useState(false);
   const seenCriticalEventIdsRef = useRef<Set<string>>(new Set());
 
   const selectedSite = sites.find(s => s.id === selectedSiteId) || sites[0] || null;
@@ -138,17 +140,35 @@ const AuthenticatedAppShell: React.FC = () => {
     }
   }, [selectedSiteId]);
 
+  const loadActiveBlockedCount = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/defense/blocked-ips?active_only=true');
+      if (res.ok) {
+        const data = await res.json();
+        setActiveBlockedCount(Array.isArray(data) ? data.length : 0);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
   useEffect(() => {
     loadSites();
-    const timer = setInterval(loadSites, 15000);
+    const timer = setInterval(loadSites, 8000);
     return () => clearInterval(timer);
   }, [loadSites]);
 
   useEffect(() => {
     loadTelemetryAggregates();
-    const timer = setInterval(loadTelemetryAggregates, 10000);
+    const timer = setInterval(loadTelemetryAggregates, 8000);
     return () => clearInterval(timer);
   }, [loadTelemetryAggregates]);
+
+  useEffect(() => {
+    loadActiveBlockedCount();
+    const timer = setInterval(loadActiveBlockedCount, 8000);
+    return () => clearInterval(timer);
+  }, [loadActiveBlockedCount, eventVersion, selectedSiteId]);
 
   const handleSiteUpdated = useCallback((updated: MonitoredSite) => {
     setSites(prev => {
@@ -165,10 +185,7 @@ const AuthenticatedAppShell: React.FC = () => {
 
   const handleSecurityEvent = useCallback((incoming: SecurityEvent) => {
     setEventVersion(v => v + 1);
-    const isCriticalSchemaEvent =
-      incoming.severity === 'CRITICAL' &&
-      (incoming.eventType === 'SCHEMA_ENUMERATION' || Boolean(incoming.schemaName && incoming.tableName));
-    if (isCriticalSchemaEvent && !seenCriticalEventIdsRef.current.has(incoming.id)) {
+    if (!seenCriticalEventIdsRef.current.has(incoming.id)) {
       seenCriticalEventIdsRef.current.add(incoming.id);
       setCriticalAlertModalEvent(incoming);
     }
@@ -242,6 +259,7 @@ const AuthenticatedAppShell: React.FC = () => {
   const handleRefresh = () => {
     loadSites();
     loadTelemetryAggregates();
+    loadActiveBlockedCount();
     refreshEvents();
   };
 
@@ -260,6 +278,27 @@ const AuthenticatedAppShell: React.FC = () => {
       // handled gracefully
     }
   };
+
+  const handleMarkSiteHealthy = useCallback(async (explicitSiteId?: number) => {
+    const targetId = explicitSiteId || selectedSite?.id;
+    if (!targetId) return;
+    setMarkingHealthy(true);
+    try {
+      const res = await apiFetch(`/api/sites/${targetId}/mark-healthy`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.site) {
+          handleSiteUpdated(data.site);
+        }
+        setEventVersion(v => v + 1);
+        await Promise.all([loadSites(), loadTelemetryAggregates(), refreshEvents()]);
+      }
+    } finally {
+      setMarkingHealthy(false);
+    }
+  }, [selectedSite?.id, handleSiteUpdated, loadSites, loadTelemetryAggregates, refreshEvents]);
 
   const criticalAlertCount =
     selectedSite?.health_status && selectedSite.health_status !== 'Not connected'
@@ -294,6 +333,15 @@ const AuthenticatedAppShell: React.FC = () => {
             onSiteCreated={handleSiteCreated}
             onSiteDeleted={handleSiteDeleted}
             onToggleIncident={handleToggleIncident}
+            onMarkHealthy={() => handleMarkSiteHealthy()}
+            markingHealthy={markingHealthy}
+            activeBlockedCount={activeBlockedCount}
+            eventVersion={eventVersion}
+            onIpUnblocked={() => {
+              setEventVersion(v => v + 1);
+              loadTelemetryAggregates();
+              refreshEvents();
+            }}
           />
         );
       case 'database-schema':
@@ -397,9 +445,17 @@ const AuthenticatedAppShell: React.FC = () => {
         }}
         onContained={() => {
           setEventVersion(v => v + 1);
+          loadSites();
           loadTelemetryAggregates();
           refreshEvents();
         }}
+        onUnblocked={() => {
+          setEventVersion(v => v + 1);
+          loadSites();
+          loadTelemetryAggregates();
+          refreshEvents();
+        }}
+        onMarkHealthy={handleMarkSiteHealthy}
         onViewDatabaseSchema={() => {
           if (criticalAlertModalEvent?.siteId) {
             setSelectedSiteId(criticalAlertModalEvent.siteId);

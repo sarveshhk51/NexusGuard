@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { SecurityPostureCard } from '../dashboard/SecurityPostureCard';
 import { MetricCards } from '../dashboard/MetricCards';
 import { AlertsChart } from '../dashboard/AlertsChart';
@@ -41,6 +41,11 @@ interface DashboardViewProps {
   onSiteCreated: (site: MonitoredSite) => void;
   onSiteDeleted?: (siteId: number) => void;
   onToggleIncident: (confirmed: boolean) => void;
+  onMarkHealthy?: () => void;
+  markingHealthy?: boolean;
+  activeBlockedCount?: number;
+  eventVersion?: number;
+  onIpUnblocked?: () => void;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -66,7 +71,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onSiteUpdated,
   onSiteCreated,
   onSiteDeleted,
-  onToggleIncident
+  onToggleIncident,
+  onMarkHealthy,
+  markingHealthy = false,
+  activeBlockedCount = 0,
+  eventVersion = 0,
+  onIpUnblocked,
 }) => {
   const onboardingRef = useRef<HTMLDivElement>(null);
   const [showSetupWizard, setShowSetupWizard] = useState(false);
@@ -75,6 +85,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     selectedSite !== null &&
     selectedSite.health_status !== 'Not connected' &&
     selectedSite.onboarding_state === 'connected';
+
+  useEffect(() => {
+    if (isSiteConnected) {
+      setShowSetupWizard(false);
+    }
+  }, [isSiteConnected, selectedSite?.id]);
 
   const shouldShowOnboarding = !isSiteConnected || showSetupWizard;
 
@@ -96,6 +112,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onOpenOnboarding={handleOpenOnboarding}
         onInspectTargets={() => onNavigateTab('targets')}
         onToggleIncident={onToggleIncident}
+        onMarkHealthy={onMarkHealthy}
+        markingHealthy={markingHealthy}
+        activeBlockedCount={activeBlockedCount}
       />
 
       {shouldShowOnboarding && (
@@ -142,7 +161,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         <div className="lg:col-span-5 xl:col-span-4 space-y-5 min-w-0">
-          <BlockedIPsCard isSiteConnected={isSiteConnected} />
+          <BlockedIPsCard
+            isSiteConnected={isSiteConnected}
+            refreshTrigger={eventVersion}
+            onUnblocked={onIpUnblocked}
+          />
           <DatabaseEventsChart data={sourceBreakdownData} isConnected={isSiteConnected} />
         </div>
       </div>
