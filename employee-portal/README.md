@@ -1,24 +1,34 @@
-# Employee Portal (Deployment Target 1)
+# NexusGuard — Employee Portal (`employee-portal`)
 
-Standalone employee directory and compensation demo web application. All records (`employees`, `departments`, `salaries`, `payroll_runs`) are strictly synthetic fixtures (`*.northstar-demo.invalid`) for authorized NexusGuard testing.
+Standalone FastAPI employee directory & compensation portal (`api/index.py` → `app:app`) deployed independently on **Vercel** and monitored server-side by the central Python FastAPI backend on **Render**.
 
-## Separation & Safety Boundaries
-- Contains **no** hacking language, attack controls, or attacker terminal UI.
-- Normal employee/HR authentication (`portal_state.db` with salted `scrypt` password hashes) restricts salary visibility by role.
-- Server-side `NEXUSGUARD_API_KEY` stays strictly in environment variables (never in browser HTML or JS).
-- Uses a short-lived read-only connection (`?mode=ro` or `PORTAL_READONLY_DATABASE_URL`) for local schema metadata introspection, and builds a physically isolated decoy SQLite database (`employee_decoy.db`) populated strictly with fabricated synthetic rows.
+---
 
-## Environment Variables
-Copy `.env.example` to `.env`:
-- `EMPLOYEE_PORTAL_HOST` (default `127.0.0.1`)
-- `EMPLOYEE_PORTAL_PORT` (default `4000`)
-- `NEXUSGUARD_API_KEY`
-- `NEXUSGUARD_INGEST_URL` (e.g. `http://localhost:5173`)
-- `NEXUSGUARD_SITE_DOMAIN` (registered domain in NexusGuard)
-- `PORTAL_READONLY_DATABASE_URL` (optional read-only SQLAlchemy URL for PostgreSQL/MySQL metadata scanning)
-- `LAB_CONSOLE_SHARED_SECRET` (optional shared HMAC secret with Attack Console; defaults to `SHA256(NEXUSGUARD_API_KEY)`)
+## Vercel Deployment Settings
 
-## Run Locally
+- **Branch**: `employee-portal`
+- **Root Directory**: `employee-portal` (or `.` when deploying standalone from the `employee-portal` branch with root pointing at `employee-portal`)
+- **Framework Preset**: `FastAPI` / `Other` (uses `vercel.json` → `/api/index.py`)
+- **Environment Variables**:
+
+| Name | Example Value |
+|---|---|
+| `ENVIRONMENT` | `production` |
+| `NEXUSGUARD_INGEST_URL` | `https://your-nexusguard-backend.onrender.com` |
+| `NEXUSGUARD_API_KEY` | `<target-site-api-key>` |
+| `NEXUSGUARD_SITE_DOMAIN` | `your-employee-portal.vercel.app` |
+| `NEXUSGUARD_VERIFICATION_TOKEN` *(optional)* | Token shown in NexusGuard Onboarding Step 1 (served at `/.well-known/nexusguard-verification.txt`) |
+
+> Note on Vercel Serverless: On Vercel (`VERCEL=1`), the SQLite files (`employee_portal.db`, `employee_decoy.db`, `portal_state.db`) live in `/tmp/nexusguard-employee-portal` and periodic background tasks (`_background_heartbeat_loop`) do not run between requests; instead, startup and throttled live request middleware send real authenticated heartbeats to Render during traffic.
+
+---
+
+## Local Development & Tests
+
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
 python app.py
+pytest -v test_employee_portal.py
 ```

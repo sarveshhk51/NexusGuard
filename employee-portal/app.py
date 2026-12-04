@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 import uvicorn
 
@@ -370,8 +370,21 @@ def portal_home():
 
 
 @app.get("/health")
+@app.get("/api/health")
 def portal_health():
-    return {"status": "ok", "service": "Northstar Employee Portal"}
+    return {
+        "status": "ok",
+        "service": "Northstar Employee Portal",
+        "nexusguard_configured": portal_state.ng_client.is_configured(),
+    }
+
+
+@app.get("/.well-known/nexusguard-verification.txt", include_in_schema=False)
+def nexusguard_domain_verification():
+    token = os.getenv("NEXUSGUARD_VERIFICATION_TOKEN", "").strip()
+    if not token:
+        raise HTTPException(status_code=404, detail="Verification token not configured.")
+    return PlainTextResponse(f"nexusguard-verify={token}\n")
 
 
 def _assert_ip_not_blocked(ip: str) -> None:
@@ -406,12 +419,18 @@ def portal_login(payload: LoginRequest, request: Request, response: Response):
         is_lab_session=False,
         state_path=AUTH_STATE_DB_PATH,
     )
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto") == "https"
+        or os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+        or bool(os.getenv("VERCEL"))
+    )
     response.set_cookie(
         key="portal_session",
         value=sess["session_token"],
         httponly=True,
         samesite="lax",
-        secure=(request.url.scheme == "https" or bool(os.getenv("VERCEL"))),
+        secure=is_https,
         path="/",
     )
     return {
@@ -421,8 +440,20 @@ def portal_login(payload: LoginRequest, request: Request, response: Response):
 
 
 @app.post("/api/portal/logout")
-def portal_logout(response: Response):
-    response.delete_cookie("portal_session", path="/")
+def portal_logout(request: Request, response: Response):
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto") == "https"
+        or os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+        or bool(os.getenv("VERCEL"))
+    )
+    response.delete_cookie(
+        "portal_session",
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+    )
     return {"status": "signed_out"}
 
 
@@ -1111,6 +1142,6 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
 
 
 if __name__ == "__main__":
-    host = os.getenv("EMPLOYEE_PORTAL_HOST", "127.0.0.1")
-    port = int(os.getenv("EMPLOYEE_PORTAL_PORT", "4000"))
+    host = os.getenv("EMPLOYEE_PORTAL_HOST", "0.0.0.0" if os.getenv("PORT") else "127.0.0.1")
+    port = int(os.getenv("PORT") or os.getenv("EMPLOYEE_PORTAL_PORT", "4000"))
     uvicorn.run(app, host=host, port=port)
