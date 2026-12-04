@@ -2,8 +2,11 @@
 *.db-journal
 *.sqlite*
 .env
-.env.local
+.env.*
+!.env.example
 .vercel/
 .venv/
+venv/
 __pycache__/
 .pytest_cache/
+.DS_Store
