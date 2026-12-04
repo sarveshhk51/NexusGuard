@@ -1,10 +1,66 @@
+databases:
+  - name: nexusguard-postgres
+    plan: starter
+    databaseName: nexusguard
+    user: nexusguard_app
+
 services:
   - type: web
     name: nexusguard-backend
-    env: python
+    runtime: python
     rootDir: backend
+    plan: starter
     buildCommand: pip install -r requirements.txt
+    preDeployCommand: python -m app.compat.migrate
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
-        value: 3.11.9
+        value: "3.11.9"
+      - key: ENVIRONMENT
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: ENABLE_API_DOCS
+        value: "false"
+      - key: ALLOW_LOCAL_HTTP_ONBOARDING
+        value: "false"
+      - key: AUTH_COOKIE_SECURE
+        value: "true"
+      - key: AUTH_COOKIE_SAMESITE
+        value: none
+      - key: ENABLE_IN_PROCESS_WORKER
+        value: "false"
+      - key: AUTH_SESSION_SECRET
+        generateValue: true
+      - key: METADATA_DATABASE_URL
+        fromDatabase:
+          name: nexusguard-postgres
+          property: connectionString
+      - key: CORS_ORIGINS
+        sync: false
+      - key: NEXUSGUARD_BOOTSTRAP_ADMIN_EMAIL
+        sync: false
+      - key: NEXUSGUARD_BOOTSTRAP_ADMIN_PASSWORD
+        sync: false
+
+  - type: worker
+    name: nexusguard-monitor-worker
+    runtime: python
+    rootDir: backend
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m app.worker
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: ENVIRONMENT
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: WORKER_INTERVAL_SECONDS
+        value: "30"
+      - key: METADATA_DATABASE_URL
+        fromDatabase:
+          name: nexusguard-postgres
+          property: connectionString
