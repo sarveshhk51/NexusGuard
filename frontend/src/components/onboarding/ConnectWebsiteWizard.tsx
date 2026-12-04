@@ -1002,8 +1002,8 @@ ${codeBlock}
             type="url"
             value={demoBaseUrlInput}
             onChange={e => setDemoBaseUrlInput(e.target.value)}
-            placeholder="Optional local demo endpoint URL (e.g. http://127.0.0.1:4000)"
-            aria-label="Optional local demo endpoint URL"
+            placeholder="Optional demo endpoint URL (e.g. https://employee-portal.vercel.app)"
+            aria-label="Optional demo endpoint URL"
             className="flex-1 rounded-lg border border-slate-700 bg-slate-950/90 px-3 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-500"
           />
           <button
