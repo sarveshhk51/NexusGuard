@@ -2,7 +2,7 @@
 FastAPI dependencies for authenticated HTTP and WebSocket access and tenant authorization.
 """
 
-from typing import Optional
+from typing import Callable, Optional
 from fastapi import Depends, HTTPException, Request, WebSocket, status
 from sqlalchemy.orm import Session
 
@@ -50,6 +50,25 @@ def get_current_user(
     request.state.session_expires_at = session.expires_at
     request.state.tenant_id = user.tenant_id
     return user
+
+
+VALID_ROLES = frozenset({"admin", "analyst", "viewer"})
+
+
+def require_roles(*allowed_roles: str) -> Callable[[User], User]:
+    """Enforce three-tier RBAC (admin, analyst, viewer) on protected endpoints."""
+    normalized = {r.strip().lower() for r in allowed_roles if r.strip()}
+
+    def _dependency(current_user: User = Depends(get_current_user)) -> User:
+        user_role = (current_user.role or "").strip().lower()
+        if user_role not in normalized:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient role permissions for this operation.",
+            )
+        return current_user
+
+    return _dependency
 
 
 def get_current_tenant(

@@ -15,12 +15,28 @@ SCRYPT_P = 1
 SCRYPT_DKLEN = 32
 MIN_PASSWORD_LENGTH = 10
 
+IS_PRODUCTION = (
+    os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+    or os.getenv("RENDER", "").strip().lower() in ("1", "true", "yes")
+    or os.getenv("VERCEL", "").strip().lower() in ("1", "true", "yes")
+)
+
 SESSION_COOKIE_NAME = os.getenv("AUTH_COOKIE_NAME", "nexusguard_session")
 SESSION_TTL_MINUTES = int(os.getenv("AUTH_SESSION_TTL_MINUTES", "480"))
-COOKIE_SECURE = os.getenv("AUTH_COOKIE_SECURE", "false").lower() == "true"
-COOKIE_SAMESITE = os.getenv("AUTH_COOKIE_SAMESITE", "lax").lower()
+
+_raw_cookie_secure = os.getenv("AUTH_COOKIE_SECURE", "").strip().lower()
+COOKIE_SECURE = (
+    _raw_cookie_secure == "true" if _raw_cookie_secure in ("true", "false") else IS_PRODUCTION
+)
+
+_default_samesite = "none" if IS_PRODUCTION else "lax"
+COOKIE_SAMESITE = os.getenv("AUTH_COOKIE_SAMESITE", _default_samesite).strip().lower()
 if COOKIE_SAMESITE not in ("lax", "strict", "none"):
-    COOKIE_SAMESITE = "lax"
+    COOKIE_SAMESITE = _default_samesite
+if COOKIE_SAMESITE == "none" and IS_PRODUCTION:
+    COOKIE_SECURE = True
+
+SESSION_SECRET = (os.getenv("AUTH_SESSION_SECRET") or os.getenv("SECRET_KEY") or "").strip()
 
 
 def hash_password(password: str) -> str:
@@ -72,5 +88,11 @@ def generate_session_token() -> str:
 
 
 def hash_session_token(raw_token: str) -> str:
-    """Compute SHA-256 hex digest of an opaque session token for DB storage."""
+    """Compute HMAC-SHA256 (when AUTH_SESSION_SECRET/SECRET_KEY is set) or SHA-256 hex digest."""
+    if SESSION_SECRET:
+        return hmac.new(
+            SESSION_SECRET.encode("utf-8"),
+            raw_token.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()

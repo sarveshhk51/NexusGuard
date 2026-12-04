@@ -56,7 +56,15 @@ def validate_and_normalize_site_url(raw_url: str) -> Tuple[str, str, bool]:
     if not host:
         raise ValueError("Website URL must include a valid domain or hostname.")
 
-    allow_local_http = os.getenv("ALLOW_LOCAL_HTTP_ONBOARDING", "true").lower() == "true"
+    _is_prod = (
+        os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+        or os.getenv("RENDER", "").strip().lower() in ("1", "true", "yes")
+        or os.getenv("VERCEL", "").strip().lower() in ("1", "true", "yes")
+    )
+    allow_local_http = os.getenv(
+        "ALLOW_LOCAL_HTTP_ONBOARDING",
+        "false" if _is_prod else "true",
+    ).lower() == "true"
     is_local = host in LOCAL_HOSTS
 
     if scheme == "http" and not (is_local and allow_local_http):

@@ -148,6 +148,9 @@ class AuthService:
         normalized_email = email.strip().lower()
         if not normalized_email or "@" not in normalized_email:
             raise ValueError("A valid email address is required.")
+        normalized_role = (role or "admin").strip().lower()
+        if normalized_role not in ("admin", "analyst", "viewer"):
+            raise ValueError("Role must be one of: admin, analyst, viewer.")
 
         tenant = self.get_or_create_tenant(slug=tenant_slug, name=tenant_name)
         existing = self.db.query(User).filter(User.email == normalized_email).first()
@@ -156,7 +159,7 @@ class AuthService:
                 raise ValueError(f"User '{normalized_email}' already exists.")
             existing.password_hash = hash_password(password)
             existing.full_name = full_name.strip() or existing.full_name
-            existing.role = role
+            existing.role = normalized_role
             existing.is_active = True
             self.db.commit()
             self.db.refresh(existing)
@@ -167,7 +170,7 @@ class AuthService:
             email=normalized_email,
             full_name=full_name.strip() or normalized_email.split("@")[0],
             password_hash=hash_password(password),
-            role=role,
+            role=normalized_role,
             is_active=True,
         )
         self.db.add(user)

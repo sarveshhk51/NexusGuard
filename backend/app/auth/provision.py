@@ -54,7 +54,7 @@ def main(argv=None) -> int:
     parser.add_argument("--password", help="Password (prompted securely if omitted)")
     parser.add_argument("--tenant-slug", default="default", help="Tenant slug identifier")
     parser.add_argument("--tenant-name", default="NexusGuard Primary", help="Tenant display name")
-    parser.add_argument("--role", default="admin", choices=["admin", "analyst"], help="User role")
+    parser.add_argument("--role", default="admin", choices=["admin", "analyst", "viewer"], help="User role")
     parser.add_argument(
         "--update-password",
         action="store_true",

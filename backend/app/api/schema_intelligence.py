@@ -6,7 +6,7 @@ Requires authenticated SOC user context and enforces tenant target ownership.
 import os
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
-from app.auth.dependencies import get_current_user, require_target_access
+from app.auth.dependencies import get_current_user, require_roles, require_target_access
 from app.auth.models import User
 from app.compat.database_adapter import (
     DatabaseAdapterCompat,
@@ -43,7 +43,7 @@ def get_target_adapter(target_id: int) -> DatabaseAdapterCompat:
 )
 def reflect_target_schema(
     target_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     session: Session = Depends(get_metadata_db),
 ):
     require_target_access(target_id, session, current_user, claim_if_unowned=True)

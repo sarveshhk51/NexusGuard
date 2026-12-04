@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import get_current_user, require_target_access
+from app.auth.dependencies import get_current_user, require_roles, require_target_access
 from app.auth.models import User
 from app.compat.database import get_db
 from app.defense.models import BlockedIP
@@ -63,7 +63,7 @@ def list_blocked_ips(
 @router.post("/block", summary="Manually Block an IP Address")
 def manually_block_ip(
     req: BlockIPRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     defense = DefenseService(db)
@@ -80,7 +80,7 @@ def manually_block_ip(
 @router.post("/unblock/{ip_address}", summary="Unblock an IP Address")
 async def unblock_ip(
     ip_address: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     defense = DefenseService(db)
@@ -141,7 +141,7 @@ class ContainThreatRequest(BaseModel):
 @router.post("/contain-threat", summary="Block observed IP, revoke site-issued session, and verify rejection")
 async def contain_threat(
     req: ContainThreatRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     onb = OnboardingService(db)
@@ -341,7 +341,7 @@ async def contain_threat(
 
 @router.post("/unblock-all", summary="Unblock All IPs / Reset Containment")
 def unblock_all_ips(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
     defense = DefenseService(db)
@@ -355,7 +355,7 @@ def unblock_all_ips(
 )
 async def simulate_attack(
     req: SimulateAttackRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     require_target_access(req.target_id, db, current_user, claim_if_unowned=True)

@@ -8,7 +8,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import get_current_user, require_target_access
+from app.auth.dependencies import get_current_user, require_roles, require_target_access
 from app.auth.models import User
 from app.compat.database import get_db
 from app.security_events.schemas import (
@@ -95,7 +95,7 @@ def get_events_by_source(
 )
 async def create_security_event(
     event_in: SecurityEventCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     require_target_access(event_in.target_id, db, current_user, claim_if_unowned=True)
@@ -237,7 +237,7 @@ def get_alert(
 def update_alert_status(
     alert_id: str,
     status_update: AlertStatusUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     service = SecurityEventService(db)

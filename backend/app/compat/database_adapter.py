@@ -6,6 +6,7 @@ Does NOT seed demo telemetry on normal startup.
 
 import os
 import threading
+from urllib.parse import urlparse
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
@@ -15,16 +16,49 @@ _DEFAULT_SQLITE_URL = (
     if os.getenv("VERCEL")
     else "sqlite:///nexusguard_metadata.db"
 )
-_raw_db_url = os.getenv("METADATA_DATABASE_URL", _DEFAULT_SQLITE_URL).strip()
+_raw_db_url = (
+    os.getenv("METADATA_DATABASE_URL")
+    or os.getenv("DATABASE_URL")
+    or _DEFAULT_SQLITE_URL
+).strip()
 if _raw_db_url.startswith("postgres://"):
     _raw_db_url = "postgresql://" + _raw_db_url[len("postgres://"):]
 METADATA_DB_URL = _raw_db_url
+
+
+def _build_engine_kwargs(url: str) -> dict:
+    lower = url.lower()
+    if "sqlite" in lower:
+        return {
+            "connect_args": {"check_same_thread": False},
+            "pool_pre_ping": True,
+        }
+
+    kwargs: dict = {
+        "pool_pre_ping": True,
+        "pool_size": int(os.getenv("DB_POOL_SIZE", "10")),
+        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "20")),
+        "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT", "30")),
+        "pool_recycle": int(os.getenv("DB_POOL_RECYCLE", "1800")),
+    }
+    if lower.startswith("postgresql") and "sslmode=" not in lower:
+        parsed_host = (urlparse(url).hostname or "").lower()
+        default_ssl = "disable" if parsed_host in ("localhost", "127.0.0.1", "::1") else "require"
+        ssl_mode = os.getenv("DB_SSL_MODE", default_ssl).strip()
+        if ssl_mode:
+            kwargs["connect_args"] = {"sslmode": ssl_mode}
+    elif "mysql" in lower:
+        target_ssl = os.getenv("DB_SSL_MODE", "").strip().lower()
+        if target_ssl in ("require", "verify-ca", "verify-full"):
+            kwargs["connect_args"] = {"ssl": {}}
+    return kwargs
+
+
 _init_lock = threading.Lock()
 _default_db_initialized = False
 metadata_engine = create_engine(
     METADATA_DB_URL,
-    connect_args={"check_same_thread": False} if "sqlite" in METADATA_DB_URL else {},
-    pool_pre_ping=True,
+    **_build_engine_kwargs(METADATA_DB_URL),
 )
 MetadataSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=metadata_engine)
 
@@ -52,9 +86,12 @@ class DatabaseAdapterCompat:
     """Compatibility shim providing target database engines."""
 
     def __init__(self, connection_url: str):
-        self.connection_url = connection_url
-        self._engine: Engine = create_engine(connection_url, pool_pre_ping=True)
-        if "sqlite" in connection_url.lower():
+        normalized = (connection_url or "").strip()
+        if normalized.startswith("postgres://"):
+            normalized = "postgresql://" + normalized[len("postgres://"):]
+        self.connection_url = normalized
+        self._engine: Engine = create_engine(normalized, **_build_engine_kwargs(normalized))
+        if "sqlite" in normalized.lower():
             from sqlalchemy import event
 
             decoy_db_path = get_sqlite_decoy_db_path()
@@ -129,6 +166,7 @@ def _ensure_schema_migrations(eng: Engine) -> None:
         "is_authorized_demo_lab": f"BOOLEAN NOT NULL DEFAULT {bool_false}",
         "demo_test_base_url": "VARCHAR(512)",
     }
+    if_not_exists = "IF NOT EXISTS " if is_postgres else ""
     with eng.begin() as conn:
         for table_name in tables_needing_tenant:
             if not inspector.has_table(table_name):
@@ -136,7 +174,7 @@ def _ensure_schema_migrations(eng: Engine) -> None:
             cols = {col["name"] for col in inspector.get_columns(table_name)}
             if "tenant_id" not in cols:
                 conn.execute(
-                    text(f"ALTER TABLE {table_name} ADD COLUMN tenant_id INTEGER NOT NULL DEFAULT 1")
+                    text(f"ALTER TABLE {table_name} ADD COLUMN {if_not_exists}tenant_id INTEGER NOT NULL DEFAULT 1")
                 )
 
         if inspector.has_table("nexusguard_security_events"):
@@ -144,7 +182,7 @@ def _ensure_schema_migrations(eng: Engine) -> None:
             for col_name, col_def in event_extra_columns.items():
                 if col_name not in evt_cols:
                     conn.execute(
-                        text(f"ALTER TABLE nexusguard_security_events ADD COLUMN {col_name} {col_def}")
+                        text(f"ALTER TABLE nexusguard_security_events ADD COLUMN {if_not_exists}{col_name} {col_def}")
                     )
 
         if inspector.has_table("nexusguard_sites"):
@@ -152,7 +190,7 @@ def _ensure_schema_migrations(eng: Engine) -> None:
             for col_name, col_def in site_extra_columns.items():
                 if col_name not in site_cols:
                     conn.execute(
-                        text(f"ALTER TABLE nexusguard_sites ADD COLUMN {col_name} {col_def}")
+                        text(f"ALTER TABLE nexusguard_sites ADD COLUMN {if_not_exists}{col_name} {col_def}")
                     )
 
         if inspector.has_table("nexusguard_site_schemas"):
@@ -160,7 +198,7 @@ def _ensure_schema_migrations(eng: Engine) -> None:
             for col_name, col_def in schema_snapshot_extra_columns.items():
                 if col_name not in snap_cols:
                     conn.execute(
-                        text(f"ALTER TABLE nexusguard_site_schemas ADD COLUMN {col_name} {col_def}")
+                        text(f"ALTER TABLE nexusguard_site_schemas ADD COLUMN {if_not_exists}{col_name} {col_def}")
                     )
 
         if inspector.has_table("nexusguard_blocked_ips"):
@@ -168,7 +206,7 @@ def _ensure_schema_migrations(eng: Engine) -> None:
             for col_name, col_def in blocked_ip_extra_columns.items():
                 if col_name not in blk_cols:
                     conn.execute(
-                        text(f"ALTER TABLE nexusguard_blocked_ips ADD COLUMN {col_name} {col_def}")
+                        text(f"ALTER TABLE nexusguard_blocked_ips ADD COLUMN {if_not_exists}{col_name} {col_def}")
                     )
 
 

@@ -2,14 +2,20 @@
 NexusGuard — Unified Cyber Deception Database Security Platform.
 """
 
-import os
+import asyncio
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+import logging
+import os
+from typing import List
 
-from app.compat.database_adapter import init_metadata_db
+from fastapi import FastAPI, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse
+from sqlalchemy import text
+
+from app.compat.database_adapter import init_metadata_db, metadata_engine
 from app.auth.provision import bootstrap_admin_from_env
+from app.auth.security import IS_PRODUCTION, SESSION_SECRET
 from app.auth.router import router as auth_router
 from app.onboarding.router import router as sites_router
 from app.onboarding.ingest_router import router as ingest_router
@@ -21,13 +27,92 @@ from app.websocket.router import router as websocket_router
 from app.defense.router import router as defense_router
 from app.defense.middleware import IPContainmentMiddleware
 
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("nexusguard.main")
+
+
+def resolve_allowed_origins() -> List[str]:
+    """
+    Resolve explicit allowed CORS & WebSocket origins.
+    Wildcard '*' is intentionally rejected when credentialed cookies/WS are enabled.
+    """
+    default_origins = (
+        ""
+        if IS_PRODUCTION
+        else "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173"
+    )
+    raw_combined = ",".join(
+        part
+        for part in (
+            os.getenv("CORS_ORIGINS", default_origins),
+            os.getenv("FRONTEND_ORIGINS", ""),
+        )
+        if part
+    )
+    origins: List[str] = []
+    for item in raw_combined.split(","):
+        cleaned = item.strip().rstrip("/")
+        if not cleaned:
+            continue
+        if cleaned == "*":
+            logger.warning("Ignoring wildcard '*' in CORS_ORIGINS because credentialed auth is enabled.")
+            continue
+        if cleaned not in origins:
+            origins.append(cleaned)
+
+    for host_env in (
+        "VERCEL_URL",
+        "VERCEL_BRANCH_URL",
+        "VERCEL_PROJECT_PRODUCTION_URL",
+        "RENDER_EXTERNAL_URL",
+    ):
+        val = os.getenv(host_env, "").strip().rstrip("/")
+        if val:
+            origin = val if val.startswith("http") else f"https://{val}"
+            if origin not in origins:
+                origins.append(origin)
+    return origins
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize metadata tables and optional env-provisioned first admin."""
     init_metadata_db()
     bootstrap_admin_from_env()
-    yield
+    if IS_PRODUCTION and not SESSION_SECRET:
+        logger.warning(
+            "AUTH_SESSION_SECRET / SECRET_KEY is not set in production; "
+            "set a strong secret in Render environment variables."
+        )
+
+    worker_task = None
+    if os.getenv("ENABLE_IN_PROCESS_WORKER", "false").strip().lower() == "true":
+        from app.worker import run_monitoring_cycle
+
+        async def _in_process_loop():
+            interval = max(15, int(os.getenv("WORKER_INTERVAL_SECONDS", "30")))
+            while True:
+                await asyncio.sleep(interval)
+                try:
+                    await asyncio.to_thread(run_monitoring_cycle)
+                except Exception as exc:
+                    logger.warning("In-process monitor sweep failed: %s", exc)
+
+        worker_task = asyncio.create_task(_in_process_loop())
+
+    try:
+        yield
+    finally:
+        if worker_task is not None:
+            worker_task.cancel()
+            try:
+                await worker_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(
@@ -38,8 +123,8 @@ app = FastAPI(
         "real-time threat detection, live WebSocket SOC broadcasting, and dynamic IP containment."
     ),
     version="1.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url="/docs" if not IS_PRODUCTION or os.getenv("ENABLE_API_DOCS", "false").lower() == "true" else None,
+    redoc_url="/redoc" if not IS_PRODUCTION or os.getenv("ENABLE_API_DOCS", "false").lower() == "true" else None,
     lifespan=lifespan,
 )
 
@@ -47,23 +132,14 @@ app = FastAPI(
 app.add_middleware(IPContainmentMiddleware)
 
 # 2. CORS configuration (explicit origins so credentialed HttpOnly session cookies work cleanly)
-_raw_origins = os.getenv(
-    "CORS_ORIGINS",
-    "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173",
-)
-_allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()]
-for _vercel_host_env in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
-    _vh = os.getenv(_vercel_host_env, "").strip()
-    if _vh:
-        _origin = _vh if _vh.startswith("http") else f"https://{_vh}"
-        if _origin not in _allowed_origins:
-            _allowed_origins.append(_origin)
+ALLOWED_ORIGINS = resolve_allowed_origins()
+app.state.allowed_origins = ALLOWED_ORIGINS
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_allowed_origins,
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -81,20 +157,34 @@ app.include_router(defense_router)
 
 @app.get("/", include_in_schema=False)
 def root():
-    return RedirectResponse(url="/docs")
+    if app.docs_url:
+        return RedirectResponse(url="/docs")
+    return {"service": "NexusGuard API", "status": "running", "health": "/health"}
 
 
 @app.get("/health", tags=["System"])
 @app.get("/api/health", tags=["System"])
 def health_check():
-    return {
-        "status": "healthy",
+    db_ok = False
+    try:
+        with metadata_engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        db_ok = True
+    except Exception as exc:
+        logger.error("Health check database probe failed: %s", exc)
+
+    payload = {
+        "status": "healthy" if db_ok else "unhealthy",
+        "database": "connected" if db_ok else "disconnected",
         "service": "NexusGuard Unified Cyber Deception Platform",
         "subsystems": {
-            "auth": "Session Authentication & Tenant Isolation",
-            "subsystem_2": "Schema Intelligence & Deception Engine (Person 2)",
-            "subsystem_3": "Threat Detection & WebSocket SOC (Person 3)",
+            "auth": "Session Authentication & Three-Tier RBAC",
+            "subsystem_2": "Schema Intelligence & Deception Engine",
+            "subsystem_3": "Threat Detection & WebSocket SOC",
             "active_defense": "Dynamic IP Containment & Webhook Mitigation",
         },
         "version": "1.0.0",
     }
+    if not db_ok:
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)
+    return payload

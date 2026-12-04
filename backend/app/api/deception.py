@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from app.api.schema_intelligence import get_target_adapter
-from app.auth.dependencies import get_current_user, require_target_access
+from app.auth.dependencies import get_current_user, require_roles, require_target_access
 from app.auth.models import User
 from app.compat.database_adapter import get_metadata_db
 from app.deception.constants import DECOY_SCHEMA_NAME, DeploymentStatus
@@ -44,7 +44,7 @@ class DecoyDeleteRequest(BaseModel):
 def generate_decoy(
     target_id: int,
     payload: DecoyGenerateRequest = DecoyGenerateRequest(),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin")),
     session: Session = Depends(get_metadata_db),
 ):
     require_target_access(target_id, session, current_user, claim_if_unowned=True)
@@ -86,7 +86,7 @@ def generate_decoy(
 def deploy_decoy(
     target_id: int,
     payload: DecoyDeployRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin")),
     session: Session = Depends(get_metadata_db),
 ):
     require_target_access(target_id, session, current_user, claim_if_unowned=False)
@@ -192,7 +192,7 @@ def get_decoy_status(
 def remove_decoy(
     target_id: int,
     payload: DecoyDeleteRequest = DecoyDeleteRequest(),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin")),
     session: Session = Depends(get_metadata_db),
 ):
     require_target_access(target_id, session, current_user, claim_if_unowned=False)
@@ -230,7 +230,7 @@ def remove_decoy(
 )
 def verify_decoy(
     target_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     session: Session = Depends(get_metadata_db),
 ):
     require_target_access(target_id, session, current_user, claim_if_unowned=False)

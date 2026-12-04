@@ -12,7 +12,7 @@ import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import get_current_user
+from app.auth.dependencies import get_current_user, require_roles
 from app.auth.models import User
 from app.compat.database import get_db
 from app.onboarding.service import (
@@ -75,7 +75,7 @@ def list_sites(
 @router.post("", status_code=status.HTTP_201_CREATED, summary="Register a website for monitoring")
 def register_site(
     payload: SiteCreateRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
     service = OnboardingService(db)
@@ -110,7 +110,7 @@ def get_site_status(
 async def delete_site_deployment(
     site_id: int,
     payload: DeleteSiteRequest = Body(...),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
     service = OnboardingService(db)
@@ -135,7 +135,7 @@ async def delete_site_deployment(
 @router.post("/{site_id}/verify-domain", summary="Verify domain ownership via DNS TXT or well-known file")
 def verify_site_domain(
     site_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     service = OnboardingService(db)
@@ -156,7 +156,7 @@ def verify_site_domain(
 )
 def create_site_api_key(
     site_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
     service = OnboardingService(db)
@@ -186,7 +186,7 @@ def create_site_api_key(
 )
 def rotate_site_api_key(
     site_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
     service = OnboardingService(db)
@@ -214,7 +214,7 @@ def rotate_site_api_key(
 @router.delete("/{site_id}/api-key", summary="Revoke the active ingestion key for this site")
 def revoke_site_api_key(
     site_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
     service = OnboardingService(db)
@@ -232,7 +232,7 @@ def revoke_site_api_key(
 def authorize_schema_scan(
     site_id: int,
     payload: SchemaAuthorizationRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     service = OnboardingService(db)
@@ -266,7 +266,7 @@ def get_site_database_schema(
 def configure_demo_lab_mode(
     site_id: int,
     payload: DemoLabModeRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
     service = OnboardingService(db)
@@ -293,7 +293,7 @@ def configure_demo_lab_mode(
 async def initiate_schema_enumeration_test(
     site_id: int,
     payload: SchemaEnumTestRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     service = OnboardingService(db)
@@ -392,7 +392,7 @@ async def initiate_schema_enumeration_test(
 @router.post("/{site_id}/confirm-deployment", summary="Mark server-side key deployment as confirmed by operator")
 def confirm_site_deployment(
     site_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     service = OnboardingService(db)
@@ -409,7 +409,7 @@ def confirm_site_deployment(
 @router.post("/{site_id}/test-connection", summary="Verify a real authenticated heartbeat or event was received")
 def test_site_connection(
     site_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     service = OnboardingService(db)
@@ -429,7 +429,7 @@ def test_site_connection(
 def set_site_incident(
     site_id: int,
     payload: IncidentConfirmRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     service = OnboardingService(db)
@@ -454,7 +454,7 @@ def set_site_incident(
 @router.post("/{site_id}/mark-healthy", summary="Resolve active threats/alerts and restore website health to Healthy")
 async def mark_site_healthy(
     site_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     from app.onboarding.health import compute_site_health
@@ -535,7 +535,7 @@ async def mark_site_healthy(
 async def reset_demo_site_attack_data(
     site_id: int,
     payload: DeleteSiteRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
     service = OnboardingService(db)

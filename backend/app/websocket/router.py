@@ -8,12 +8,22 @@ from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import authenticate_websocket
+from app.auth.security import IS_PRODUCTION
 from app.compat.database import get_db
 from app.websocket.manager import ws_manager
 
 logger = logging.getLogger("nexusguard.websocket.router")
 
 router = APIRouter(tags=["WebSocket SOC Stream"])
+
+
+def _is_valid_ws_origin(websocket: WebSocket) -> bool:
+    origin = (websocket.headers.get("origin") or "").strip().rstrip("/")
+    if not origin:
+        # Non-browser clients / TestClient omit Origin; enforce Origin when browser-supplied
+        return not IS_PRODUCTION
+    allowed = getattr(websocket.app.state, "allowed_origins", []) or []
+    return origin in allowed
 
 
 @router.websocket("/ws")
@@ -28,6 +38,10 @@ async def alerts_websocket_endpoint(
     Rejects unauthenticated connections with policy violation close code 1008.
     Supports optional ?site_id=<id> scope verified against the user's tenant.
     """
+    if not _is_valid_ws_origin(websocket):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Origin not allowed")
+        return
+
     user = authenticate_websocket(websocket, db)
     if not user:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Authentication required")
