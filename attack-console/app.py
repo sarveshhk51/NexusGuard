@@ -76,15 +76,20 @@ class ConsoleNewSessionRequest(BaseModel):
     target_url: Optional[str] = Field(default=None, max_length=512)
 
 
+def _is_production() -> bool:
+    return (
+        os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+        or os.getenv("RENDER", "").strip().lower() in ("1", "true", "yes")
+        or os.getenv("VERCEL", "").strip().lower() in ("1", "true", "yes")
+    )
+
+
 def _nexusguard_backend_url() -> str:
     for env_name in ("NEXUSGUARD_BACKEND_URL", "NEXUSGUARD_INGEST_URL"):
         configured = os.getenv(env_name, "").strip().rstrip("/")
         if configured:
             return configured
-    if os.getenv("VERCEL"):
-        vh = os.getenv("VERCEL_URL", "").strip().rstrip("/")
-        if vh:
-            return vh if vh.startswith("http") else f"https://{vh}"
+    if _is_production():
         return ""
     return "http://127.0.0.1:8000"
 
@@ -100,13 +105,18 @@ def _default_target_url() -> str:
     configured = os.getenv("TARGET_PORTAL_URL", "").strip().rstrip("/")
     if configured:
         return configured
-    if os.getenv("VERCEL"):
+    if _is_production():
         return ""
     return "http://127.0.0.1:4000"
 
 
 def _default_target_domain() -> str:
-    return os.getenv("TARGET_SITE_DOMAIN", "127.0.0.1").strip()
+    configured = os.getenv("TARGET_SITE_DOMAIN", "").strip()
+    if configured:
+        return configured
+    if _is_production():
+        return ""
+    return "127.0.0.1"
 
 
 def _ng_headers() -> Dict[str, str]:
@@ -216,8 +226,16 @@ def console_home():
 
 
 @app.get("/health")
+@app.get("/api/health")
 def console_health():
-    return {"status": "ok", "service": "BLACKSHELL Console"}
+    backend_configured = bool(_nexusguard_backend_url())
+    key_configured = bool(_nexusguard_api_key())
+    return {
+        "status": "ok",
+        "service": "BLACKSHELL Console",
+        "backend_configured": backend_configured,
+        "key_configured": key_configured,
+    }
 
 
 @app.get("/api/console/target-status")
@@ -283,7 +301,11 @@ async def connect_target(payload: ConnectTargetRequest, response: Response, requ
             value=sess_id,
             httponly=True,
             samesite="lax",
-            secure=(request.url.scheme == "https" or bool(os.getenv("VERCEL"))),
+            secure=(
+                request.url.scheme == "https"
+                or request.headers.get("x-forwarded-proto") == "https"
+                or _is_production()
+            ),
             path="/",
         )
 
@@ -351,7 +373,11 @@ async def request_new_session(
             value=console_state.active_device_session_id,
             httponly=True,
             samesite="lax",
-            secure=(request.url.scheme == "https" or bool(os.getenv("VERCEL"))),
+            secure=(
+                request.url.scheme == "https"
+                or request.headers.get("x-forwarded-proto") == "https"
+                or _is_production()
+            ),
             path="/",
         )
     return {
@@ -679,7 +705,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
         id="targetLinkInput"
         class="input-field"
         type="text"
-        placeholder="http://127.0.0.1:4000"
+        placeholder="https://your-employee-portal.vercel.app"
         autocomplete="off"
         required
       />
@@ -979,6 +1005,6 @@ CONSOLE_HTML = """<!DOCTYPE html>
 
 
 if __name__ == "__main__":
-    host = os.getenv("ATTACK_CONSOLE_HOST", "127.0.0.1")
-    port = int(os.getenv("ATTACK_CONSOLE_PORT", "4005"))
+    host = os.getenv("ATTACK_CONSOLE_HOST", "0.0.0.0" if os.getenv("PORT") else "127.0.0.1")
+    port = int(os.getenv("PORT") or os.getenv("ATTACK_CONSOLE_PORT", "4005"))
     uvicorn.run(app, host=host, port=port)

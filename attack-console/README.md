@@ -1,16 +1,34 @@
-# Security-Lab Attack Console (Deployment Target 2)
+# NexusGuard — BLACKSHELL Attack Console (`attack-console`)
 
-Separately deployable security-lab console for running fixed, allowlisted, non-destructive test scenarios against the authorized Employee Portal demo target.
+Standalone FastAPI security-lab attacker terminal UI deployed independently on **Vercel** (`api/index.py` → `app:app`) and connected server-to-server to the central Python FastAPI backend on **Render**.
 
-## Guardrails
-- Accepts **no** arbitrary URLs, hosts, SQL statements, or OS shell commands.
-- Server-side HMAC signing uses `LAB_CONSOLE_SHARED_SECRET` or `SHA256(NEXUSGUARD_API_KEY)` stored strictly in environment variables (never in browser HTML/JS).
-- Disables scenario actions honestly when the target readiness endpoint is unavailable or reports missing capabilities.
-- Receives only schema metadata or fabricated decoy records from the target's isolated decoy DB.
+---
 
-## Environment Variables
-- `ATTACK_CONSOLE_HOST` (default `127.0.0.1`)
-- `ATTACK_CONSOLE_PORT` (default `4005`)
-- `TARGET_PORTAL_URL` (default `http://127.0.0.1:4000`)
-- `TARGET_SITE_DOMAIN` (registered target domain in NexusGuard)
-- `NEXUSGUARD_API_KEY` or `LAB_CONSOLE_SHARED_SECRET`
+## Vercel Deployment Settings
+
+- **Branch**: `attack-console`
+- **Root Directory**: `attack-console` (or `.` when deploying standalone from the `attack-console` branch with root pointing at `attack-console`)
+- **Framework Preset**: `FastAPI` / `Other` (uses `vercel.json` → `/api/index.py`)
+- **Environment Variables**:
+
+| Name | Example Value |
+|---|---|
+| `ENVIRONMENT` | `production` |
+| `NEXUSGUARD_BACKEND_URL` | `https://your-nexusguard-backend.onrender.com` |
+| `NEXUSGUARD_API_KEY` | `<target-site-api-key>` |
+| `TARGET_PORTAL_URL` | `https://your-employee-portal.vercel.app` |
+| `TARGET_SITE_DOMAIN` | `your-employee-portal.vercel.app` |
+
+> Security: Browser JS in the Attack Console communicates only with relative `/api/console/*` routes on its own origin. `NEXUSGUARD_API_KEY` stays strictly server-side.
+
+---
+
+## Local Development & Tests
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+python app.py
+pytest -v test_attack_console.py
+```
