@@ -21,6 +21,20 @@ DEFAULT_DECOY_PROBE_PATHS = frozenset({
 })
 
 
+def _is_placeholder(val: str) -> bool:
+    trimmed = (val or "").strip()
+    if not trimmed:
+        return True
+    lower = trimmed.lower()
+    return (
+        trimmed.startswith("<")
+        or ">" in trimmed
+        or "replace_with" in lower
+        or "your-" in lower
+        or "your_" in lower
+    )
+
+
 def schedule_nonblocking_telemetry(coro: Coroutine[Any, Any, Any]) -> None:
     """Dispatch an async telemetry call without blocking request handling or leaking unhandled task errors."""
     try:
@@ -50,13 +64,16 @@ class EmployeePortalNexusGuardClient:
 
     @property
     def api_key(self) -> str:
-        return os.getenv("NEXUSGUARD_API_KEY", "").strip()
+        val = os.getenv("NEXUSGUARD_API_KEY", "").strip()
+        if _is_placeholder(val) or not val.startswith("ng_live_"):
+            return ""
+        return val
 
     @property
     def ingest_url(self) -> str:
         for env_name in ("NEXUSGUARD_INGEST_URL", "NEXUSGUARD_API_BASE_URL", "NEXUSGUARD_BASE_URL"):
             val = os.getenv(env_name, "").strip().rstrip("/")
-            if val:
+            if val and not _is_placeholder(val):
                 return val
         is_prod = (
             os.getenv("ENVIRONMENT", "").strip().lower() == "production"
@@ -67,14 +84,13 @@ class EmployeePortalNexusGuardClient:
 
     @property
     def site_domain(self) -> str:
-        return os.getenv("NEXUSGUARD_SITE_DOMAIN", "").strip()
+        val = os.getenv("NEXUSGUARD_SITE_DOMAIN", "").strip()
+        if _is_placeholder(val):
+            return ""
+        return val
 
     def is_configured(self) -> bool:
-        return bool(
-            self.api_key
-            and self.ingest_url
-            and self.api_key != "ng_live_replace_with_your_saved_key"
-        )
+        return bool(self.api_key and self.ingest_url)
 
     def _signing_secrets(self) -> list[str]:
         """Allowed HMAC signing secrets (SHA256(NEXUSGUARD_API_KEY) + optional LAB_CONSOLE_SHARED_SECRET)."""

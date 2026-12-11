@@ -212,6 +212,17 @@ app = FastAPI(
 )
 
 
+async def _dispatch_telemetry(coro) -> None:
+    """Await bounded telemetry in Vercel serverless functions so events flush before freeze; background otherwise."""
+    if os.getenv("VERCEL"):
+        try:
+            await asyncio.wait_for(coro, timeout=3.0)
+        except Exception:
+            pass
+    else:
+        schedule_nonblocking_telemetry(coro)
+
+
 @app.middleware("http")
 async def nexusguard_security_middleware(request: Request, call_next):
     """Non-blockingly report decoy probe paths and unauthorized 401/403 responses to NexusGuard."""
@@ -222,7 +233,7 @@ async def nexusguard_security_middleware(request: Request, call_next):
     is_decoy_probe = req_path in DEFAULT_DECOY_PROBE_PATHS
 
     if is_decoy_probe and portal_state.ng_client.is_configured():
-        schedule_nonblocking_telemetry(
+        await _dispatch_telemetry(
             portal_state.ng_client.report_security_event(
                 event_type="DECOY_ACCESS",
                 severity="CRITICAL",
@@ -245,9 +256,9 @@ async def nexusguard_security_middleware(request: Request, call_next):
             and not req_path.startswith("/api/nexusguard/")
         ):
             _last_activity_heartbeat_at = now_mono
-            schedule_nonblocking_telemetry(portal_state.ng_client.send_heartbeat("ok"))
+            await _dispatch_telemetry(portal_state.ng_client.send_heartbeat("ok"))
         if response.status_code in (401, 403) and req_path in PROTECTED_PORTAL_DATA_PATHS:
-            schedule_nonblocking_telemetry(
+            await _dispatch_telemetry(
                 portal_state.ng_client.report_security_event(
                     event_type="AUTHENTICATION_ANOMALY",
                     severity="HIGH" if response.status_code == 403 else "MEDIUM",
@@ -266,7 +277,7 @@ async def nexusguard_security_middleware(request: Request, call_next):
             portal_state.failed_login_attempts[client_ip] = recent
             if len(recent) >= 5:
                 portal_state.failed_login_attempts[client_ip] = []
-                schedule_nonblocking_telemetry(
+                await _dispatch_telemetry(
                     portal_state.ng_client.report_security_event(
                         event_type="AUTHENTICATION_ANOMALY",
                         severity="HIGH",
@@ -403,7 +414,7 @@ def portal_health():
 @app.get("/.well-known/nexusguard-verification.txt", include_in_schema=False)
 def nexusguard_domain_verification():
     token = os.getenv("NEXUSGUARD_VERIFICATION_TOKEN", "").strip()
-    if not token:
+    if not token or token.startswith("<") or ">" in token or "your_" in token.lower():
         raise HTTPException(status_code=404, detail="Verification token not configured.")
     return PlainTextResponse(f"nexusguard-verify={token}\n")
 
