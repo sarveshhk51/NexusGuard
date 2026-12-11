@@ -107,10 +107,15 @@ def _verify_hmac_headers(request: Request, target_domain: Optional[str] = None) 
     sig = request.headers.get("x-nexusguard-test-signature", "")
     domain = target_domain or request.headers.get("x-nexusguard-site-domain", "")
 
-    if not portal_state.ng_client.verify_signed_request(
+    ok, err_code, err_detail = portal_state.ng_client.verify_signed_request_detailed(
         timestamp=ts, nonce=nonce, signature=sig, domain=domain
-    ):
-        raise HTTPException(status_code=401, detail="Invalid or expired signed request.")
+    )
+    if not ok:
+        raise HTTPException(
+            status_code=401,
+            detail=err_detail,
+            headers={"X-NexusGuard-Auth-Code": err_code},
+        )
 
     # Reject replayed nonces within 120s window
     now = time.time()
@@ -118,7 +123,11 @@ def _verify_hmac_headers(request: Request, target_domain: Optional[str] = None) 
         k: exp for k, exp in portal_state.seen_nonces.items() if exp > now
     }
     if nonce in portal_state.seen_nonces:
-        raise HTTPException(status_code=401, detail="Replay nonce rejected.")
+        raise HTTPException(
+            status_code=401,
+            detail="Replay nonce rejected.",
+            headers={"X-NexusGuard-Auth-Code": "REPLAY_NONCE_REJECTED"},
+        )
     portal_state.seen_nonces[nonce] = now + 120.0
 
 
@@ -408,6 +417,7 @@ def portal_health():
         "status": "ok",
         "service": "Northstar Employee Portal",
         "nexusguard_configured": portal_state.ng_client.is_configured(),
+        "integration_version": "2.0.0",
     }
 
 
@@ -555,6 +565,10 @@ def get_capabilities(request: Request):
     _verify_hmac_headers(request)
     return {
         "ready": True,
+        "integration_version": "2.0.0",
+        "auth_scheme": "hmac-sha256",
+        "access_scope": "decoy-only",
+        "os_shell_access": False,
         "site_domain": portal_state.ng_client.site_domain or "127.0.0.1",
         "scenarios": [
             {"id": sid, **meta} for sid, meta in FIXED_SCENARIOS.items()
