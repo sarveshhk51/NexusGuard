@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Server, Database, RefreshCw, Globe } from 'lucide-react';
 import { MonitoredSite } from '../../types/soc';
 import { WsConnectionStatus } from '../../hooks/useSimulatedWebSocket';
-import { apiFetch } from '../../utils/apiConfig';
+import { apiFetchCachedJson } from '../../utils/apiConfig';
 import { evaluateHeartbeatState } from '../../utils/formatters';
 
 interface MonitoringViewProps {
@@ -19,22 +19,16 @@ export const MonitoringView: React.FC<MonitoringViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const fetchSystemHealth = async () => {
+  const fetchSystemHealth = async (force = false) => {
     setLoading(true);
     setError(null);
     try {
-      const [healthRes, metricsRes] = await Promise.all([
-        apiFetch('/api/health'),
-        apiFetch('/api/events/metrics'),
+      const [hData, mData] = await Promise.all([
+        apiFetchCachedJson<any>('/api/health', { ttlMs: 8000, forceRefresh: force }),
+        apiFetchCachedJson<any>('/api/events/metrics', { ttlMs: 8000, forceRefresh: force }),
       ]);
-      if (healthRes.ok) {
-        setHealth(await healthRes.json());
-      } else {
-        setHealth(null);
-      }
-      if (metricsRes.ok) {
-        setMetrics(await metricsRes.json());
-      }
+      setHealth(hData);
+      if (mData) setMetrics(mData);
     } catch {
       setError('Unable to reach NexusGuard API.');
       setHealth(null);
@@ -44,8 +38,12 @@ export const MonitoringView: React.FC<MonitoringViewProps> = ({
   };
 
   useEffect(() => {
-    fetchSystemHealth();
-    const interval = setInterval(fetchSystemHealth, 10000);
+    fetchSystemHealth(true);
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchSystemHealth(true);
+      }
+    }, 20000);
     return () => clearInterval(interval);
   }, []);
 
@@ -62,7 +60,7 @@ export const MonitoringView: React.FC<MonitoringViewProps> = ({
         </div>
         <button
           type="button"
-          onClick={fetchSystemHealth}
+          onClick={() => fetchSystemHealth(true)}
           className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-soc-surface hover:bg-soc-elevated text-slate-200 rounded-lg border border-soc-border-strong transition-colors cursor-pointer"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />

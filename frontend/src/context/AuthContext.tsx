@@ -1,5 +1,12 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { apiFetch, clearSessionToken, getApiUrl, SESSION_EXPIRED_EVENT, setSessionToken } from '../utils/apiConfig';
+import {
+  apiFetch,
+  clearSessionToken,
+  getApiUrl,
+  hasSessionHint,
+  SESSION_EXPIRED_EVENT,
+  setSessionToken,
+} from '../utils/apiConfig';
 
 export interface AuthenticatedUser {
   id: number;
@@ -30,13 +37,18 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [authStatus, setAuthStatus] = useState<AuthStatus>('loading');
+  const [authStatus, setAuthStatus] = useState<AuthStatus>(() => {
+    if (typeof window !== 'undefined' && window.location.pathname === '/' && !hasSessionHint()) {
+      return 'unauthenticated';
+    }
+    return 'loading';
+  });
   const [user, setUser] = useState<AuthenticatedUser | null>(null);
   const [sessionNotice, setSessionNotice] = useState<SessionNotice | null>(null);
 
   const refreshSession = useCallback(async () => {
     try {
-      const res = await apiFetch('/api/auth/me');
+      const res = await apiFetch('/api/auth/me', { timeoutMs: 8000 });
       if (res.ok) {
         const data = await res.json();
         if (data?.user) {
@@ -78,6 +90,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password }),
+        timeoutMs: 22000,
       });
 
     let res: Response;

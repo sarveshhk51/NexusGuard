@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { SeverityBadge } from '../common/SeverityBadge';
 import { RefreshCw, ShieldOff, CheckCircle2 } from 'lucide-react';
 import { apiFetch } from '../../utils/apiConfig';
@@ -36,41 +36,43 @@ interface AlertsViewProps {
 export const AlertsView: React.FC<AlertsViewProps> = ({ onAlertStatusChanged }) => {
   const [alerts, setAlerts] = useState<(AlertRecord & { event?: LinkedEvent })[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [actionInProgress, setActionInProgress] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ id: string; msg: string } | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  const fetchAlerts = async () => {
+  const fetchAlerts = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
       setLoading(true);
-      const res = await apiFetch('/api/alerts?page=1&page_size=50');
-      if (!res.ok) return;
+      setError(null);
+      const res = await apiFetch('/api/alerts?page=1&page_size=50', { signal: controller.signal });
+      if (!res.ok) {
+        setError(`Failed to load alerts (HTTP ${res.status}).`);
+        return;
+      }
       const data = await res.json();
       if (data && Array.isArray(data.items)) {
-        // For each alert, also fetch its linked event for source_ip and query
-        const enriched = await Promise.all(
-          data.items.map(async (alert: AlertRecord) => {
-            try {
-              const evtRes = await apiFetch(`/api/events/${alert.event_id}`);
-              if (evtRes.ok) {
-                const evt = await evtRes.json();
-                return { ...alert, event: evt };
-              }
-            } catch {}
-            return alert;
-          })
-        );
-        setAlerts(enriched);
+        // Backend eagerly joins Alert.security_event -> 1 round-trip instead of N+1 calls
+        setAlerts(data.items);
       }
-    } catch {
-      // fallback
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        setError('Unable to load alerts from NexusGuard API.');
+      }
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) {
+        setLoading(false);
+      }
     }
-  };
+  }, []);
 
   useEffect(() => {
     fetchAlerts();
-  }, []);
+    return () => abortRef.current?.abort();
+  }, [fetchAlerts]);
 
   const handleIsolateIP = async (alertId: string, ev: LinkedEvent) => {
     setActionInProgress(alertId + '-isolate');
@@ -187,6 +189,12 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ onAlertStatusChanged }) 
           <span>Refresh</span>
         </button>
       </div>
+
+      {error && (
+        <div role="alert" className="p-3 rounded-lg bg-red-950/50 border border-red-700/70 text-xs text-red-100">
+          {error}
+        </div>
+      )}
 
       {loading && alerts.length === 0 ? (
         <div className="py-12 text-center text-xs font-mono text-slate-400 animate-pulse">

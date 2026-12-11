@@ -1,20 +1,9 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useCallback, useRef } from 'react';
 import { Loader2, ShieldAlert } from 'lucide-react';
 import { Sidebar } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
-import { DashboardView } from './components/views/DashboardView';
-import { DatabaseSchemaView } from './components/views/DatabaseSchemaView';
-import { TargetsView } from './components/views/TargetsView';
-import { SchemaIntelligenceView } from './components/views/SchemaIntelligenceView';
-import { DeceptionView } from './components/views/DeceptionView';
-import { AlertsView } from './components/views/AlertsView';
-import { EventsView } from './components/views/EventsView';
-import { MonitoringView } from './components/views/MonitoringView';
-import { UsersView } from './components/views/UsersView';
-import { SettingsView } from './components/views/SettingsView';
-import { CriticalAlertModal } from './components/modals/CriticalAlertModal';
-import { LandingPage } from './components/auth/LandingPage';
-import { LoginPage } from './components/auth/LoginPage';
+import { ErrorBoundary } from './components/common/ErrorBoundary';
+import { ViewSkeleton } from './components/common/ViewSkeleton';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { useSimulatedWebSocket } from './hooks/useSimulatedWebSocket';
 import {
@@ -23,9 +12,68 @@ import {
   MonitoredSite,
   NavigationTab,
   SecurityEvent,
-  SourceBreakdownPoint
+  SourceBreakdownPoint,
 } from './types/soc';
-import { apiFetch } from './utils/apiConfig';
+import { apiFetch, apiFetchCachedJson, invalidateApiCache } from './utils/apiConfig';
+
+const DashboardView = lazy(() =>
+  import('./components/views/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const DatabaseSchemaView = lazy(() =>
+  import('./components/views/DatabaseSchemaView').then((m) => ({ default: m.DatabaseSchemaView }))
+);
+const TargetsView = lazy(() =>
+  import('./components/views/TargetsView').then((m) => ({ default: m.TargetsView }))
+);
+const SchemaIntelligenceView = lazy(() =>
+  import('./components/views/SchemaIntelligenceView').then((m) => ({ default: m.SchemaIntelligenceView }))
+);
+const DeceptionView = lazy(() =>
+  import('./components/views/DeceptionView').then((m) => ({ default: m.DeceptionView }))
+);
+const AlertsView = lazy(() =>
+  import('./components/views/AlertsView').then((m) => ({ default: m.AlertsView }))
+);
+const EventsView = lazy(() =>
+  import('./components/views/EventsView').then((m) => ({ default: m.EventsView }))
+);
+const MonitoringView = lazy(() =>
+  import('./components/views/MonitoringView').then((m) => ({ default: m.MonitoringView }))
+);
+const UsersView = lazy(() =>
+  import('./components/views/UsersView').then((m) => ({ default: m.UsersView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/views/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const CriticalAlertModal = lazy(() =>
+  import('./components/modals/CriticalAlertModal').then((m) => ({ default: m.CriticalAlertModal }))
+);
+const LandingPage = lazy(() =>
+  import('./components/auth/LandingPage').then((m) => ({ default: m.LandingPage }))
+);
+const LoginPage = lazy(() =>
+  import('./components/auth/LoginPage').then((m) => ({ default: m.LoginPage }))
+);
+
+const VALID_TABS: readonly NavigationTab[] = [
+  'dashboard',
+  'database-schema',
+  'targets',
+  'schema-intelligence',
+  'deception',
+  'alerts',
+  'events',
+  'monitoring',
+  'users',
+  'settings',
+];
+
+function parseTabFromPathname(): NavigationTab {
+  if (typeof window === 'undefined') return 'dashboard';
+  const seg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0] as NavigationTab;
+  return VALID_TABS.includes(seg) ? seg : 'dashboard';
+}
 
 const EMPTY_METRICS: MetricCardData[] = [
   {
@@ -48,15 +96,17 @@ const EMPTY_METRICS: MetricCardData[] = [
   },
 ];
 
+const POLL_INTERVAL_MS = 30_000;
+
 const AuthenticatedAppShell: React.FC = () => {
   const { user, logout } = useAuth();
-  const [currentTab, setCurrentTab] = useState<NavigationTab>('dashboard');
+  const [currentTab, setCurrentTab] = useState<NavigationTab>(() => parseTabFromPathname());
   const [sites, setSites] = useState<MonitoredSite[]>([]);
   const [selectedSiteId, setSelectedSiteId] = useState<number | null>(null);
   const [metrics, setMetrics] = useState<MetricCardData[]>(EMPTY_METRICS);
   const [alertsTimeseries, setAlertsTimeseries] = useState<AlertTimeSeriesPoint[]>([]);
   const [sourceBreakdown, setSourceBreakdown] = useState<SourceBreakdownPoint[]>([]);
-  const [apiOnline, setApiOnline] = useState<boolean>(false);
+  const [apiOnline, setApiOnline] = useState<boolean>(true);
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
   const [schemaVersion, setSchemaVersion] = useState(0);
   const [eventVersion, setEventVersion] = useState(0);
@@ -64,22 +114,43 @@ const AuthenticatedAppShell: React.FC = () => {
   const [criticalAlertModalEvent, setCriticalAlertModalEvent] = useState<SecurityEvent | null>(null);
   const [markingHealthy, setMarkingHealthy] = useState(false);
   const seenCriticalEventIdsRef = useRef<Set<string>>(new Set());
+  const telemetryDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const selectedSite = sites.find(s => s.id === selectedSiteId) || sites[0] || null;
+  const selectedSite = sites.find((s) => s.id === selectedSiteId) || sites[0] || null;
 
-  const loadSites = useCallback(async () => {
+  const navigateTab = useCallback((tab: NavigationTab) => {
+    setCurrentTab(tab);
+    if (typeof window !== 'undefined') {
+      const targetPath = `/${tab}`;
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({ tab }, '', targetPath);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && (window.location.pathname === '/' || window.location.pathname === '/login')) {
+      window.history.replaceState({ tab: currentTab }, '', `/${currentTab}`);
+    }
+    const handlePopState = () => {
+      setCurrentTab(parseTabFromPathname());
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const loadSites = useCallback(async (force = false) => {
     try {
-      const [healthRes, sitesRes] = await Promise.all([
-        apiFetch('/api/health'),
-        apiFetch('/api/sites'),
+      const [healthRes, list] = await Promise.all([
+        apiFetch('/api/health', { timeoutMs: 8000 }),
+        apiFetchCachedJson<MonitoredSite[]>('/api/sites', { ttlMs: 10_000, forceRefresh: force }),
       ]);
       setApiOnline(healthRes.ok);
-      if (sitesRes.ok) {
-        const list: MonitoredSite[] = await sitesRes.json();
+      if (Array.isArray(list)) {
         setSites(list);
         if (list.length > 0) {
-          setSelectedSiteId(prev =>
-            prev && list.some(s => s.id === prev) ? prev : list[0].id
+          setSelectedSiteId((prev) =>
+            prev && list.some((s) => s.id === prev) ? prev : list[0].id
           );
         } else {
           setSelectedSiteId(null);
@@ -90,7 +161,7 @@ const AuthenticatedAppShell: React.FC = () => {
     }
   }, []);
 
-  const loadTelemetryAggregates = useCallback(async () => {
+  const loadTelemetryAggregates = useCallback(async (force = false) => {
     try {
       const siteQuery = selectedSiteId ? `site_id=${selectedSiteId}` : '';
       const metricsPath = siteQuery ? `/api/events/metrics?${siteQuery}` : '/api/events/metrics';
@@ -99,53 +170,60 @@ const AuthenticatedAppShell: React.FC = () => {
         : '/api/events/timeseries?days=7';
       const srcPath = siteQuery ? `/api/events/by-source?${siteQuery}` : '/api/events/by-source';
 
-      const [mRes, tsRes, srcRes] = await Promise.all([
-        apiFetch(metricsPath),
-        apiFetch(tsPath),
-        apiFetch(srcPath),
+      const [mData, tsData, srcData] = await Promise.all([
+        apiFetchCachedJson<any>(metricsPath, { ttlMs: 8_000, forceRefresh: force }),
+        apiFetchCachedJson<AlertTimeSeriesPoint[]>(tsPath, { ttlMs: 8_000, forceRefresh: force }),
+        apiFetchCachedJson<SourceBreakdownPoint[]>(srcPath, { ttlMs: 8_000, forceRefresh: force }),
       ]);
 
-      if (mRes.ok) {
-        const data = await mRes.json();
+      if (mData) {
         setMetrics([
           {
             id: 'active-threats',
             title: 'Active threats',
-            value: data.active_threats_count ?? 0,
+            value: mData.active_threats_count ?? 0,
             description: 'Events with NEW or INVESTIGATING status',
           },
           {
             id: 'critical-alerts',
             title: 'Critical alerts',
-            value: data.critical_count ?? 0,
+            value: mData.critical_count ?? 0,
             description: 'Critical detections requiring SOC review',
           },
           {
             id: 'decoy-interactions',
             title: 'Decoy interactions',
-            value: data.decoy_interactions_count ?? 0,
+            value: mData.decoy_interactions_count ?? 0,
             description: 'Probes directed to synthetic traps or decoy paths',
           },
         ]);
       }
 
-      if (tsRes.ok) {
-        setAlertsTimeseries(await tsRes.json());
-      }
-      if (srcRes.ok) {
-        setSourceBreakdown(await srcRes.json());
-      }
+      if (tsData) setAlertsTimeseries(tsData);
+      if (srcData) setSourceBreakdown(srcData);
     } catch {
       // Preserve last loaded aggregates with stale marker handled by stream hook
     }
   }, [selectedSiteId]);
 
-  const loadActiveBlockedCount = useCallback(async () => {
+  const scheduleTelemetryRefresh = useCallback(() => {
+    if (telemetryDebounceRef.current) {
+      clearTimeout(telemetryDebounceRef.current);
+    }
+    telemetryDebounceRef.current = setTimeout(() => {
+      invalidateApiCache('/api/events');
+      loadTelemetryAggregates(true);
+    }, 750);
+  }, [loadTelemetryAggregates]);
+
+  const loadActiveBlockedCount = useCallback(async (force = false) => {
     try {
-      const res = await apiFetch('/api/defense/blocked-ips?active_only=true');
-      if (res.ok) {
-        const data = await res.json();
-        setActiveBlockedCount(Array.isArray(data) ? data.length : 0);
+      const data = await apiFetchCachedJson<any[]>('/api/defense/blocked-ips?active_only=true', {
+        ttlMs: 8_000,
+        forceRefresh: force,
+      });
+      if (Array.isArray(data)) {
+        setActiveBlockedCount(data.length);
       }
     } catch {
       // Non-fatal
@@ -153,38 +231,69 @@ const AuthenticatedAppShell: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    loadSites();
-    const timer = setInterval(loadSites, 8000);
+    loadSites(true);
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadSites(true);
+      }
+    }, POLL_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [loadSites]);
 
   useEffect(() => {
-    loadTelemetryAggregates();
-    const timer = setInterval(loadTelemetryAggregates, 8000);
-    return () => clearInterval(timer);
+    loadTelemetryAggregates(true);
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadTelemetryAggregates(true);
+      }
+    }, POLL_INTERVAL_MS);
+    return () => {
+      clearInterval(timer);
+      if (telemetryDebounceRef.current) {
+        clearTimeout(telemetryDebounceRef.current);
+      }
+    };
   }, [loadTelemetryAggregates]);
 
   useEffect(() => {
-    loadActiveBlockedCount();
-    const timer = setInterval(loadActiveBlockedCount, 8000);
+    loadActiveBlockedCount(eventVersion > 0);
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadActiveBlockedCount(true);
+      }
+    }, POLL_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [loadActiveBlockedCount, eventVersion, selectedSiteId]);
 
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        loadSites(true);
+        loadTelemetryAggregates(true);
+        loadActiveBlockedCount(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [loadSites, loadTelemetryAggregates, loadActiveBlockedCount]);
+
   const handleSiteUpdated = useCallback((updated: MonitoredSite) => {
-    setSites(prev => {
-      const exists = prev.some(s => s.id === updated.id);
+    invalidateApiCache('/api/sites');
+    setSites((prev) => {
+      const exists = prev.some((s) => s.id === updated.id);
       if (!exists) return [updated, ...prev];
-      return prev.map(s => (s.id === updated.id ? updated : s));
+      return prev.map((s) => (s.id === updated.id ? updated : s));
     });
   }, []);
 
   const handleSiteCreated = useCallback((created: MonitoredSite) => {
-    setSites(prev => [created, ...prev.filter(s => s.id !== created.id)]);
+    invalidateApiCache('/api/sites');
+    setSites((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
     setSelectedSiteId(created.id);
   }, []);
 
   const handleSecurityEvent = useCallback((incoming: SecurityEvent) => {
-    setEventVersion(v => v + 1);
+    setEventVersion((v) => v + 1);
     if (!seenCriticalEventIdsRef.current.has(incoming.id)) {
       seenCriticalEventIdsRef.current.add(incoming.id);
       setCriticalAlertModalEvent(incoming);
@@ -192,15 +301,16 @@ const AuthenticatedAppShell: React.FC = () => {
   }, []);
 
   const handleSchemaUpdated = useCallback(() => {
-    setSchemaVersion(v => v + 1);
+    setSchemaVersion((v) => v + 1);
   }, []);
 
   const clearEventsRef = useRef<() => void>(() => {});
 
   const handleSiteDeleted = useCallback((deletedSiteId: number) => {
-    setSites(prev => {
-      const remaining = prev.filter(s => s.id !== deletedSiteId);
-      setSelectedSiteId(curr =>
+    invalidateApiCache('/api/');
+    setSites((prev) => {
+      const remaining = prev.filter((s) => s.id !== deletedSiteId);
+      setSelectedSiteId((curr) =>
         curr === deletedSiteId ? (remaining[0]?.id ?? null) : curr
       );
       if (remaining.length === 0) {
@@ -210,14 +320,14 @@ const AuthenticatedAppShell: React.FC = () => {
       }
       return remaining;
     });
-    setCriticalAlertModalEvent(prev => (prev?.siteId === deletedSiteId ? null : prev));
+    setCriticalAlertModalEvent((prev) => (prev?.siteId === deletedSiteId ? null : prev));
     clearEventsRef.current();
-    setEventVersion(v => v + 1);
-    setSchemaVersion(v => v + 1);
-    setCurrentTab('dashboard');
-    loadSites();
-    loadTelemetryAggregates();
-  }, [loadSites, loadTelemetryAggregates]);
+    setEventVersion((v) => v + 1);
+    setSchemaVersion((v) => v + 1);
+    navigateTab('dashboard');
+    loadSites(true);
+    loadTelemetryAggregates(true);
+  }, [loadSites, loadTelemetryAggregates, navigateTab]);
 
   const {
     events,
@@ -232,12 +342,12 @@ const AuthenticatedAppShell: React.FC = () => {
     togglePause,
     clearEvents,
     setFilterSeverity,
-    setSearchQuery
+    setSearchQuery,
   } = useSimulatedWebSocket({
     enabled: true,
     siteId: selectedSite?.id ?? null,
     onSiteStatusUpdate: handleSiteUpdated,
-    onEventReceived: loadTelemetryAggregates,
+    onEventReceived: scheduleTelemetryRefresh,
     onSecurityEvent: handleSecurityEvent,
     onSchemaUpdated: handleSchemaUpdated,
     onSiteDeleted: handleSiteDeleted,
@@ -245,25 +355,26 @@ const AuthenticatedAppShell: React.FC = () => {
 
   clearEventsRef.current = clearEvents;
 
-  const handleSelectMetric = (metricId: string) => {
+  const handleSelectMetric = useCallback((metricId: string) => {
     if (metricId === 'critical-alerts') {
-      setCurrentTab('alerts');
+      navigateTab('alerts');
     } else if (metricId === 'decoy-interactions') {
-      setCurrentTab('events');
+      navigateTab('events');
     } else if (metricId === 'active-threats') {
       setFilterSeverity('CRITICAL');
-      setCurrentTab('dashboard');
+      navigateTab('dashboard');
     }
-  };
+  }, [navigateTab, setFilterSeverity]);
 
-  const handleRefresh = () => {
-    loadSites();
-    loadTelemetryAggregates();
-    loadActiveBlockedCount();
+  const handleRefresh = useCallback(() => {
+    invalidateApiCache('/api/');
+    loadSites(true);
+    loadTelemetryAggregates(true);
+    loadActiveBlockedCount(true);
     refreshEvents();
-  };
+  }, [loadSites, loadTelemetryAggregates, loadActiveBlockedCount, refreshEvents]);
 
-  const handleToggleIncident = async (confirmed: boolean) => {
+  const handleToggleIncident = useCallback(async (confirmed: boolean) => {
     if (!selectedSite) return;
     try {
       const res = await apiFetch(`/api/sites/${selectedSite.id}/incident`, {
@@ -277,7 +388,7 @@ const AuthenticatedAppShell: React.FC = () => {
     } catch {
       // handled gracefully
     }
-  };
+  }, [selectedSite, handleSiteUpdated]);
 
   const handleMarkSiteHealthy = useCallback(async (explicitSiteId?: number) => {
     const targetId = explicitSiteId || selectedSite?.id;
@@ -292,8 +403,9 @@ const AuthenticatedAppShell: React.FC = () => {
         if (data.site) {
           handleSiteUpdated(data.site);
         }
-        setEventVersion(v => v + 1);
-        await Promise.all([loadSites(), loadTelemetryAggregates(), refreshEvents()]);
+        invalidateApiCache('/api/');
+        setEventVersion((v) => v + 1);
+        await Promise.all([loadSites(true), loadTelemetryAggregates(true), refreshEvents()]);
       }
     } finally {
       setMarkingHealthy(false);
@@ -302,7 +414,7 @@ const AuthenticatedAppShell: React.FC = () => {
 
   const criticalAlertCount =
     selectedSite?.health_status && selectedSite.health_status !== 'Not connected'
-      ? Number(metrics.find(m => m.id === 'critical-alerts')?.value ?? 0)
+      ? Number(metrics.find((m) => m.id === 'critical-alerts')?.value ?? 0)
       : 0;
 
   const renderContent = () => {
@@ -327,7 +439,7 @@ const AuthenticatedAppShell: React.FC = () => {
             onSetFilterSeverity={setFilterSeverity}
             onSetSearchQuery={setSearchQuery}
             onSelectMetric={handleSelectMetric}
-            onNavigateTab={setCurrentTab}
+            onNavigateTab={navigateTab}
             onSelectSite={setSelectedSiteId}
             onSiteUpdated={handleSiteUpdated}
             onSiteCreated={handleSiteCreated}
@@ -338,8 +450,9 @@ const AuthenticatedAppShell: React.FC = () => {
             activeBlockedCount={activeBlockedCount}
             eventVersion={eventVersion}
             onIpUnblocked={() => {
-              setEventVersion(v => v + 1);
-              loadTelemetryAggregates();
+              invalidateApiCache('/api/');
+              setEventVersion((v) => v + 1);
+              loadTelemetryAggregates(true);
               refreshEvents();
             }}
           />
@@ -351,8 +464,8 @@ const AuthenticatedAppShell: React.FC = () => {
             schemaVersion={schemaVersion}
             eventVersion={eventVersion}
             onSiteUpdated={handleSiteUpdated}
-            onOpenSettings={() => setCurrentTab('settings')}
-            onOpenAlerts={() => setCurrentTab('alerts')}
+            onOpenSettings={() => navigateTab('settings')}
+            onOpenAlerts={() => navigateTab('alerts')}
           />
         );
       case 'targets':
@@ -362,10 +475,10 @@ const AuthenticatedAppShell: React.FC = () => {
             selectedSiteId={selectedSite?.id ?? null}
             onSelectSite={(id) => {
               setSelectedSiteId(id);
-              setCurrentTab('dashboard');
+              navigateTab('dashboard');
             }}
-            onRefreshSites={loadSites}
-            onGoToSetup={() => setCurrentTab('settings')}
+            onRefreshSites={() => loadSites(true)}
+            onGoToSetup={() => navigateTab('settings')}
           />
         );
       case 'schema-intelligence':
@@ -374,13 +487,20 @@ const AuthenticatedAppShell: React.FC = () => {
         return (
           <DeceptionView
             selectedSite={selectedSite}
-            onGoToSettings={() => setCurrentTab('settings')}
+            onGoToSettings={() => navigateTab('settings')}
           />
         );
       case 'alerts':
-        return <AlertsView onAlertStatusChanged={() => setEventVersion(v => v + 1)} />;
+        return (
+          <AlertsView
+            onAlertStatusChanged={() => {
+              invalidateApiCache('/api/events');
+              setEventVersion((v) => v + 1);
+            }}
+          />
+        );
       case 'events':
-        return <EventsView events={rawEvents} />;
+        return <EventsView events={rawEvents} siteId={selectedSite?.id ?? null} />;
       case 'monitoring':
         return <MonitoringView selectedSite={selectedSite} wsStatus={connectionStatus} />;
       case 'users':
@@ -393,7 +513,7 @@ const AuthenticatedAppShell: React.FC = () => {
             onSiteUpdated={handleSiteUpdated}
             onSiteCreated={handleSiteCreated}
             onSiteDeleted={handleSiteDeleted}
-            onOpenDatabaseSchema={() => setCurrentTab('database-schema')}
+            onOpenDatabaseSchema={() => navigateTab('database-schema')}
           />
         );
       default:
@@ -405,7 +525,7 @@ const AuthenticatedAppShell: React.FC = () => {
     <div className="flex h-screen w-screen overflow-hidden bg-soc-canvas text-slate-100 font-sans">
       <Sidebar
         currentTab={currentTab}
-        onSelectTab={setCurrentTab}
+        onSelectTab={navigateTab}
         unresolvedAlertCount={criticalAlertCount}
         selectedSite={selectedSite}
         isMobileOpen={isMobileNavOpen}
@@ -430,40 +550,51 @@ const AuthenticatedAppShell: React.FC = () => {
 
         <main className="flex-1 overflow-y-auto overflow-x-hidden p-4 md:p-6 bg-soc-canvas">
           <div className="max-w-7xl mx-auto space-y-6">
-            {renderContent()}
+            <ErrorBoundary key={currentTab} moduleName={currentTab}>
+              <Suspense fallback={<ViewSkeleton />}>{renderContent()}</Suspense>
+            </ErrorBoundary>
           </div>
         </main>
       </div>
 
-      <CriticalAlertModal
-        event={criticalAlertModalEvent}
-        site={sites.find(s => s.id === criticalAlertModalEvent?.siteId) || selectedSite}
-        onClose={() => setCriticalAlertModalEvent(null)}
-        onAcknowledged={() => {
-          setEventVersion(v => v + 1);
-          loadTelemetryAggregates();
-        }}
-        onContained={() => {
-          setEventVersion(v => v + 1);
-          loadSites();
-          loadTelemetryAggregates();
-          refreshEvents();
-        }}
-        onUnblocked={() => {
-          setEventVersion(v => v + 1);
-          loadSites();
-          loadTelemetryAggregates();
-          refreshEvents();
-        }}
-        onMarkHealthy={handleMarkSiteHealthy}
-        onViewDatabaseSchema={() => {
-          if (criticalAlertModalEvent?.siteId) {
-            setSelectedSiteId(criticalAlertModalEvent.siteId);
-          }
-          setCriticalAlertModalEvent(null);
-          setCurrentTab('database-schema');
-        }}
-      />
+      {criticalAlertModalEvent && (
+        <ErrorBoundary moduleName="Alert Modal">
+          <Suspense fallback={null}>
+            <CriticalAlertModal
+              event={criticalAlertModalEvent}
+              site={sites.find((s) => s.id === criticalAlertModalEvent?.siteId) || selectedSite}
+              onClose={() => setCriticalAlertModalEvent(null)}
+              onAcknowledged={() => {
+                invalidateApiCache('/api/');
+                setEventVersion((v) => v + 1);
+                loadTelemetryAggregates(true);
+              }}
+              onContained={() => {
+                invalidateApiCache('/api/');
+                setEventVersion((v) => v + 1);
+                loadSites(true);
+                loadTelemetryAggregates(true);
+                refreshEvents();
+              }}
+              onUnblocked={() => {
+                invalidateApiCache('/api/');
+                setEventVersion((v) => v + 1);
+                loadSites(true);
+                loadTelemetryAggregates(true);
+                refreshEvents();
+              }}
+              onMarkHealthy={handleMarkSiteHealthy}
+              onViewDatabaseSchema={() => {
+                if (criticalAlertModalEvent?.siteId) {
+                  setSelectedSiteId(criticalAlertModalEvent.siteId);
+                }
+                setCriticalAlertModalEvent(null);
+                navigateTab('database-schema');
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
     </div>
   );
 };
@@ -500,14 +631,40 @@ const RootRouter: React.FC = () => {
   }
 
   if (authStatus === 'authenticated') {
-    return <AuthenticatedAppShell />;
+    return (
+      <ErrorBoundary moduleName="SOC Workspace">
+        <AuthenticatedAppShell />
+      </ErrorBoundary>
+    );
   }
 
   if (publicView === 'login') {
-    return <LoginPage onNavigateLanding={() => setPublicView('landing')} />;
+    return (
+      <Suspense fallback={<div className="min-h-screen bg-soc-canvas" />}>
+        <LoginPage
+          onNavigateLanding={() => {
+            if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+              window.history.pushState({}, '', '/');
+            }
+            setPublicView('landing');
+          }}
+        />
+      </Suspense>
+    );
   }
 
-  return <LandingPage onNavigateLogin={() => setPublicView('login')} />;
+  return (
+    <Suspense fallback={<div className="min-h-screen bg-soc-canvas" />}>
+      <LandingPage
+        onNavigateLogin={() => {
+          if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+            window.history.pushState({}, '', '/login');
+          }
+          setPublicView('login');
+        }}
+      />
+    </Suspense>
+  );
 };
 
 export const App: React.FC = () => (

@@ -1,12 +1,21 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { SecurityPostureCard } from '../dashboard/SecurityPostureCard';
 import { MetricCards } from '../dashboard/MetricCards';
-import { AlertsChart } from '../dashboard/AlertsChart';
-import { DatabaseEventsChart } from '../dashboard/DatabaseEventsChart';
 import { LiveWebSocketStream } from '../dashboard/LiveWebSocketStream';
 import { BlockedIPsCard } from '../dashboard/BlockedIPsCard';
-import { ConnectWebsiteWizard } from '../onboarding/ConnectWebsiteWizard';
+import { ErrorBoundary } from '../common/ErrorBoundary';
+import { ChartSkeleton } from '../common/ViewSkeleton';
 import { WsConnectionStatus } from '../../hooks/useSimulatedWebSocket';
+
+const AlertsChart = lazy(() =>
+  import('../dashboard/AlertsChart').then((m) => ({ default: m.AlertsChart }))
+);
+const DatabaseEventsChart = lazy(() =>
+  import('../dashboard/DatabaseEventsChart').then((m) => ({ default: m.DatabaseEventsChart }))
+);
+const ConnectWebsiteWizard = lazy(() =>
+  import('../onboarding/ConnectWebsiteWizard').then((m) => ({ default: m.ConnectWebsiteWizard }))
+);
 import {
   MetricCardData,
   AlertTimeSeriesPoint,
@@ -119,14 +128,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
       {shouldShowOnboarding && (
         <div ref={onboardingRef}>
-          <ConnectWebsiteWizard
-            sites={sites}
-            selectedSite={selectedSite}
-            onSiteUpdated={onSiteUpdated}
-            onSiteCreated={onSiteCreated}
-            onSiteDeleted={onSiteDeleted}
-            onOpenDatabaseSchema={() => onNavigateTab('database-schema')}
-          />
+          <ErrorBoundary moduleName="Website Onboarding">
+            <Suspense fallback={<ChartSkeleton heightClass="h-44" />}>
+              <ConnectWebsiteWizard
+                sites={sites}
+                selectedSite={selectedSite}
+                onSiteUpdated={onSiteUpdated}
+                onSiteCreated={onSiteCreated}
+                onSiteDeleted={onSiteDeleted}
+                onOpenDatabaseSchema={() => onNavigateTab('database-schema')}
+              />
+            </Suspense>
+          </ErrorBoundary>
         </div>
       )}
 
@@ -157,7 +170,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             maxItems={5}
           />
 
-          <AlertsChart data={alertsData} isConnected={isSiteConnected} />
+          <ErrorBoundary moduleName="Alerts Chart">
+            <Suspense fallback={<ChartSkeleton />}>
+              <AlertsChart data={alertsData} isConnected={isSiteConnected} />
+            </Suspense>
+          </ErrorBoundary>
         </div>
 
         <div className="lg:col-span-5 xl:col-span-4 space-y-5 min-w-0">
@@ -166,7 +183,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             refreshTrigger={eventVersion}
             onUnblocked={onIpUnblocked}
           />
-          <DatabaseEventsChart data={sourceBreakdownData} isConnected={isSiteConnected} />
+          <ErrorBoundary moduleName="Exposure Chart">
+            <Suspense fallback={<ChartSkeleton heightClass="h-48" />}>
+              <DatabaseEventsChart data={sourceBreakdownData} isConnected={isSiteConnected} />
+            </Suspense>
+          </ErrorBoundary>
         </div>
       </div>
     </div>

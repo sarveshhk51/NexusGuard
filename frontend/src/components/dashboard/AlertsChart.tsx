@@ -16,7 +16,7 @@ interface AlertsChartProps {
   isConnected?: boolean;
 }
 
-export const AlertsChart: React.FC<AlertsChartProps> = ({ data, isConnected = false }) => {
+export const AlertsChart: React.FC<AlertsChartProps> = React.memo(({ data, isConnected = false }) => {
   const legendItems = [
     { label: 'Critical', colorClass: 'bg-red-500' },
     { label: 'High', colorClass: 'bg-amber-500' },
@@ -143,6 +143,7 @@ export const AlertsChart: React.FC<AlertsChartProps> = ({ data, isConnected = fa
                 strokeWidth={2}
                 fillOpacity={1}
                 fill="url(#colorCritical)"
+                isAnimationActive={false}
               />
               <Area
                 type="monotone"
@@ -153,6 +154,7 @@ export const AlertsChart: React.FC<AlertsChartProps> = ({ data, isConnected = fa
                 strokeWidth={1.75}
                 fillOpacity={1}
                 fill="url(#colorHigh)"
+                isAnimationActive={false}
               />
               <Area
                 type="monotone"
@@ -163,6 +165,7 @@ export const AlertsChart: React.FC<AlertsChartProps> = ({ data, isConnected = fa
                 strokeWidth={1.5}
                 fillOpacity={1}
                 fill="url(#colorMedium)"
+                isAnimationActive={false}
               />
               <Area
                 type="monotone"
@@ -173,6 +176,7 @@ export const AlertsChart: React.FC<AlertsChartProps> = ({ data, isConnected = fa
                 strokeWidth={1.25}
                 fillOpacity={1}
                 fill="url(#colorLow)"
+                isAnimationActive={false}
               />
             </AreaChart>
           </ResponsiveContainer>
@@ -180,4 +184,4 @@ export const AlertsChart: React.FC<AlertsChartProps> = ({ data, isConnected = fa
       )}
     </section>
   );
-};
+});

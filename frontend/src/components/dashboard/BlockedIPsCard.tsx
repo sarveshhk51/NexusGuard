@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   ShieldAlert,
   Unlock,
@@ -7,7 +7,7 @@ import {
   ChevronDown,
   ChevronRight
 } from 'lucide-react';
-import { apiFetch } from '../../utils/apiConfig';
+import { apiFetch, apiFetchCachedJson, invalidateApiCache } from '../../utils/apiConfig';
 import { formatRelativeTime, parseUtcDate } from '../../utils/formatters';
 
 interface BlockedIPRecord {
@@ -32,7 +32,7 @@ interface BlockedIPsCardProps {
   onUnblocked?: () => void;
 }
 
-export const BlockedIPsCard: React.FC<BlockedIPsCardProps> = ({
+export const BlockedIPsCard: React.FC<BlockedIPsCardProps> = React.memo(({
   isSiteConnected = false,
   refreshTrigger = 0,
   onUnblocked,
@@ -43,32 +43,39 @@ export const BlockedIPsCard: React.FC<BlockedIPsCardProps> = ({
   const [confirmingIp, setConfirmingIp] = useState<string | null>(null);
   const [showAllDetails, setShowAllDetails] = useState(false);
 
-  const fetchBlockedIPs = async () => {
+  const fetchBlockedIPs = useCallback(async (force = false) => {
     try {
       setLoading(true);
-      const res = await apiFetch('/api/defense/blocked-ips?active_only=true');
-      if (res.ok) {
-        const data = await res.json();
+      const data = await apiFetchCachedJson<BlockedIPRecord[]>(
+        '/api/defense/blocked-ips?active_only=true',
+        { ttlMs: 8000, forceRefresh: force }
+      );
+      if (Array.isArray(data)) {
         setBlockedIPs(data);
       }
     } catch {
-      // If backend offline or mock mode
+      // Preserve last fetched blocklist on transient failure
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchBlockedIPs();
-    const interval = setInterval(fetchBlockedIPs, 6000);
+    fetchBlockedIPs(refreshTrigger > 0);
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchBlockedIPs(true);
+      }
+    }, 30000);
     return () => clearInterval(interval);
-  }, [refreshTrigger]);
+  }, [fetchBlockedIPs, refreshTrigger]);
 
   const handleUnblock = async (ip: string) => {
     try {
       setUnblockingIp(ip);
       const res = await apiFetch(`/api/defense/unblock/${encodeURIComponent(ip)}`, { method: 'POST' });
       if (res.ok) {
+        invalidateApiCache('/api/defense/blocked-ips');
         setBlockedIPs(prev => prev.filter(item => item.ip_address !== ip));
         setConfirmingIp(null);
         onUnblocked?.();
@@ -112,7 +119,7 @@ export const BlockedIPsCard: React.FC<BlockedIPsCardProps> = ({
 
         <button
           type="button"
-          onClick={fetchBlockedIPs}
+          onClick={() => fetchBlockedIPs(true)}
           aria-label="Refresh blocked IP list"
           title="Refresh blocked IP list"
           className="p-1.5 rounded-lg bg-soc-surface hover:bg-soc-elevated border border-soc-border-strong text-slate-300 hover:text-slate-100 transition-colors cursor-pointer shrink-0"
@@ -274,4 +281,4 @@ export const BlockedIPsCard: React.FC<BlockedIPsCardProps> = ({
       </div>
     </section>
   );
-};
+});

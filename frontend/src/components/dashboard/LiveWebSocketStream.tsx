@@ -39,7 +39,7 @@ interface LiveWebSocketStreamProps {
   maxItems?: number;
 }
 
-export const LiveWebSocketStream: React.FC<LiveWebSocketStreamProps> = ({
+export const LiveWebSocketStream: React.FC<LiveWebSocketStreamProps> = React.memo(({
   events,
   isPaused,
   connectionStatus,
@@ -59,6 +59,13 @@ export const LiveWebSocketStream: React.FC<LiveWebSocketStreamProps> = ({
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!isMenuOpen) return;
@@ -81,7 +88,8 @@ export const LiveWebSocketStream: React.FC<LiveWebSocketStreamProps> = ({
   const handleCopyQuery = (id: string, query: string) => {
     navigator.clipboard.writeText(query);
     setCopiedQueryId(id);
-    setTimeout(() => setCopiedQueryId(null), 2000);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedQueryId(null), 2000);
   };
 
   const toggleExpand = (id: string) => {
@@ -487,4 +495,4 @@ export const LiveWebSocketStream: React.FC<LiveWebSocketStreamProps> = ({
       </div>
     </section>
   );
-};
+});
