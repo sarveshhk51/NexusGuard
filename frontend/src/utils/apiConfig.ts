@@ -36,6 +36,33 @@ function resolveWsBaseUrl(): string {
 export const WS_BASE_URL = resolveWsBaseUrl();
 
 export const SESSION_EXPIRED_EVENT = 'nexusguard:session-expired';
+const SESSION_TOKEN_STORAGE_KEY = 'nexusguard_session_token';
+
+export function getSessionToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setSessionToken(token: string | null | undefined): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (token && token.trim()) {
+      window.sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, token.trim());
+    } else {
+      window.sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+}
+
+export function clearSessionToken(): void {
+  setSessionToken(null);
+}
 
 export function getApiUrl(endpoint: string): string {
   if (endpoint.startsWith('http://') || endpoint.startsWith('https://')) {
@@ -46,18 +73,26 @@ export function getApiUrl(endpoint: string): string {
 }
 
 export function notifySessionExpired(): void {
+  clearSessionToken();
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
   }
 }
 
 /**
- * Credentialed fetch wrapper that sends HttpOnly session cookies and
- * notifies the auth context if an authenticated session expires (HTTP 401).
+ * Credentialed fetch wrapper that sends HttpOnly session cookies (plus tab-scoped Bearer fallback
+ * when cross-site cookies are restricted) and notifies the auth context on HTTP 401 expiry.
  */
 export async function apiFetch(endpoint: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers || undefined);
+  const fallbackToken = getSessionToken();
+  if (fallbackToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${fallbackToken}`);
+  }
+
   const response = await fetch(getApiUrl(endpoint), {
     ...init,
+    headers,
     credentials: 'include',
   });
 

@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { apiFetch, SESSION_EXPIRED_EVENT } from '../utils/apiConfig';
+import { apiFetch, clearSessionToken, getApiUrl, SESSION_EXPIRED_EVENT, setSessionToken } from '../utils/apiConfig';
 
 export interface AuthenticatedUser {
   id: number;
@@ -46,6 +46,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
       setUser(null);
+      clearSessionToken();
       setAuthStatus('unauthenticated');
     } catch {
       setUser(null);
@@ -72,15 +73,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const login = useCallback(async (email: string, password: string) => {
-    let res: Response;
-    try {
-      res = await apiFetch('/api/auth/login', {
+    const attemptLogin = () =>
+      apiFetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password }),
       });
+
+    let res: Response;
+    try {
+      res = await attemptLogin();
     } catch {
-      throw new Error('Unable to reach authentication service. Please try again.');
+      // Single retry for Render free-tier cold start / transient network blip
+      await new Promise((r) => setTimeout(r, 1200));
+      try {
+        res = await attemptLogin();
+      } catch {
+        // Distinguish CORS origin block from backend unavailability
+        try {
+          await fetch(getApiUrl('/health'), { mode: 'no-cors' });
+          const currentOrigin = typeof window !== 'undefined' ? window.location.origin : 'this domain';
+          throw new Error(
+            `Authentication request was blocked by CORS for ${currentOrigin}. Add this origin to CORS_ORIGINS on Render.`
+          );
+        } catch (probeErr: any) {
+          if (probeErr?.message?.includes('blocked by CORS')) {
+            throw probeErr;
+          }
+          throw new Error('Unable to reach authentication service. Please try again.');
+        }
+      }
     }
 
     if (!res.ok) {
@@ -104,6 +126,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error('Unexpected authentication response.');
     }
 
+    setSessionToken(data.access_token || null);
     setUser(data.user);
     setSessionNotice(null);
     setAuthStatus('authenticated');
@@ -115,6 +138,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {
       // Proceed with local session clear even if server is temporarily unreachable
     } finally {
+      clearSessionToken();
       setUser(null);
       setAuthStatus('unauthenticated');
       setSessionNotice({
