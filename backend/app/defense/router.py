@@ -8,12 +8,13 @@ import secrets
 from typing import Optional
 import httpx
 from pydantic import BaseModel, Field
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_user, require_roles, require_target_access
 from app.auth.models import TenantTarget, User
 from app.compat.database import get_db
+from app.core.network_identity import resolve_client_ip
 from app.defense.models import BlockedIP
 from app.defense.service import DefenseService
 from app.detection.engine import DetectionEngine
@@ -41,7 +42,7 @@ class SimulateAttackRequest(BaseModel):
         description="Attack scenario: 'decoy_breach', 'reconnaissance', or 'brute_force'",
         json_schema_extra={"example": "decoy_breach"},
     )
-    attacker_ip: str = Field(default="198.51.100.42", json_schema_extra={"example": "198.51.100.42"})
+    attacker_ip: Optional[str] = Field(default=None, max_length=64)
     attacker_user: str = Field(default="sqli_infiltrator", json_schema_extra={"example": "sqli_infiltrator"})
     target_id: Optional[int] = Field(default=None, json_schema_extra={"example": 1})
     custom_query: Optional[str] = Field(
@@ -381,6 +382,7 @@ def _resolve_tenant_target_id(db: Session, tenant_id: int) -> int:
 )
 async def simulate_attack(
     req: SimulateAttackRequest,
+    request: Request,
     current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
@@ -388,6 +390,7 @@ async def simulate_attack(
         req.target_id if req.target_id is not None else _resolve_tenant_target_id(db, current_user.tenant_id)
     )
     require_target_access(effective_target_id, db, current_user, claim_if_unowned=True)
+    effective_attacker_ip = (req.attacker_ip or "").strip() or (resolve_client_ip(request).observed_ip or "unavailable")
 
     if req.custom_query:
         query = req.custom_query
@@ -409,7 +412,7 @@ async def simulate_attack(
         engine="mysql",
         database_name="production_crm",
         username=req.attacker_user,
-        source_ip=req.attacker_ip,
+        source_ip=effective_attacker_ip,
         query=query,
     )
 
@@ -419,7 +422,7 @@ async def simulate_attack(
     result_payload = {
         "scenario": req.scenario,
         "attacker": {
-            "source_ip": req.attacker_ip,
+            "source_ip": effective_attacker_ip,
             "username": req.attacker_user,
             "query": query,
         },

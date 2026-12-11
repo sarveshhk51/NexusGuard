@@ -39,6 +39,7 @@ from app.security_events.router import router as security_events_router
 from app.websocket.router import router as websocket_router
 from app.defense.router import router as defense_router
 from app.defense.middleware import IPContainmentMiddleware
+from app.devices.router import router as devices_router
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
@@ -246,6 +247,7 @@ app.include_router(deception_router)
 app.include_router(security_events_router)
 app.include_router(websocket_router)
 app.include_router(defense_router)
+app.include_router(devices_router)
 
 
 @app.get("/", include_in_schema=False)

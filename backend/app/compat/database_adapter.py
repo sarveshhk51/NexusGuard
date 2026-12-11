@@ -511,6 +511,7 @@ def init_metadata_db(target_engine: Optional[Engine] = None):
 
         from app.auth.models import AuthBase, Tenant
         import app.onboarding.models  # noqa: F401
+        import app.devices.models  # noqa: F401
         from app.schema_intelligence.models import Base as SchemaBase
         from app.deception.models import DecoyDeployment as DeceptionBase
         from app.security_events.models import Base as SecurityBase

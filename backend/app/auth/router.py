@@ -20,6 +20,8 @@ from app.auth.security import (
 )
 from app.auth.service import AuthService
 from app.compat.database import get_db
+from app.core.network_identity import resolve_client_ip
+from app.devices.service import DeviceIdentityService
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
@@ -66,12 +68,7 @@ def _build_auth_response(
 
 
 def _client_ip(request: Request) -> str:
-    forwarded_for = request.headers.get("x-forwarded-for")
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
-    if request.client and request.client.host:
-        return request.client.host
-    return "127.0.0.1"
+    return resolve_client_ip(request).observed_ip or "unavailable"
 
 
 @router.post(
@@ -85,12 +82,13 @@ def login(
     response: Response,
     db: Session = Depends(get_db),
 ):
+    ip_info = resolve_client_ip(request)
     service = AuthService(db)
     auth_result = service.authenticate(
         email=payload.email,
         password=payload.password,
         user_agent=request.headers.get("user-agent"),
-        ip_address=_client_ip(request),
+        ip_address=ip_info.observed_ip or "unavailable",
     )
     if not auth_result:
         raise HTTPException(
@@ -99,6 +97,16 @@ def login(
         )
 
     user, raw_token, session = auth_result
+    try:
+        DeviceIdentityService(db).record_ip_observation(
+            tenant_id=user.tenant_id,
+            observed_ip=ip_info.observed_ip,
+            ip_type=ip_info.ip_type,
+            user_id=user.id,
+            source_context="auth_login",
+        )
+    except Exception:
+        pass
     is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
     response.set_cookie(
         key=SESSION_COOKIE_NAME,

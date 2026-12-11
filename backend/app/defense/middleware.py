@@ -9,6 +9,7 @@ from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from app.compat.database import DatabaseConfigError, init_metadata_db, SessionLocal
+from app.core.network_identity import resolve_client_ip
 from app.defense.service import get_cached_active_blocked_ips
 
 logger = logging.getLogger("nexusguard.defense.middleware")
@@ -36,13 +37,9 @@ class IPContainmentMiddleware(BaseHTTPMiddleware):
         if request.method == "OPTIONS" or any(path.startswith(w) for w in WHITELIST_PATHS):
             return await call_next(request)
 
-        forwarded_for = request.headers.get("x-forwarded-for")
-        if forwarded_for:
-            client_ip = forwarded_for.split(",")[0].strip()
-        elif request.client and request.client.host:
-            client_ip = request.client.host
-        else:
-            client_ip = "127.0.0.1"
+        client_ip = resolve_client_ip(request).observed_ip or ""
+        if not client_ip:
+            return await call_next(request)
 
         try:
             init_metadata_db()
