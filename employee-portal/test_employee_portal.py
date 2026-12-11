@@ -24,16 +24,41 @@ assert _spec and _spec.loader
 _spec.loader.exec_module(portal_app_mod)
 
 
-def _sign(api_key: str, domain: str, nonce: str) -> dict:
+def _sign(
+    api_key: str,
+    domain: str,
+    nonce: str,
+    *,
+    method: str = "GET",
+    path: str = "/",
+    payload=None,
+    timestamp: str | None = None,
+) -> tuple[dict, bytes]:
+    import json as _json
+
     secret = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
-    ts = str(int(time.time()))
-    sig = hmac.new(secret.encode("utf-8"), f"{ts}.{nonce}.{domain}".encode("utf-8"), hashlib.sha256).hexdigest()
-    return {
-        "X-NexusGuard-Test-Timestamp": ts,
-        "X-NexusGuard-Test-Nonce": nonce,
-        "X-NexusGuard-Test-Signature": sig,
-        "X-NexusGuard-Site-Domain": domain,
-    }
+    ts = timestamp if timestamp is not None else str(int(time.time()))
+    body_bytes = (
+        _json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        if payload is not None
+        else b""
+    )
+    body_hash = hashlib.sha256(body_bytes).hexdigest()
+    msg = (
+        f"{ts}.{nonce}.{domain.strip().lower()}.{method.strip().upper()}.{path}.{body_hash}"
+    ).encode("utf-8")
+    sig = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return (
+        {
+            "Content-Type": "application/json",
+            "X-NexusGuard-Test-Timestamp": ts,
+            "X-NexusGuard-Test-Nonce": nonce,
+            "X-NexusGuard-Test-Signature": sig,
+            "X-NexusGuard-Test-Sig-Version": "v2",
+            "X-NexusGuard-Site-Domain": domain,
+        },
+        body_bytes,
+    )
 
 
 def test_employee_portal_auth_separation_and_decoy_isolation(tmp_path, monkeypatch):
@@ -111,10 +136,19 @@ def test_employee_portal_auth_separation_and_decoy_isolation(tmp_path, monkeypat
         )
 
         # 6. Decoy scenario returns ONLY fabricated decoy records (never real employees!)
+        decoy_payload = {"scenario_id": "critical_decoy_salary_access", "site_domain": "127.0.0.1"}
+        decoy_hdrs, decoy_body_bytes = _sign(
+            "ng_live_test_secret_123456",
+            "127.0.0.1",
+            "nonce-1",
+            method="POST",
+            path="/api/nexusguard/scenarios/execute",
+            payload=decoy_payload,
+        )
         decoy_res = client.post(
             "/api/nexusguard/scenarios/execute",
-            headers=_sign("ng_live_test_secret_123456", "127.0.0.1", "nonce-1"),
-            json={"scenario_id": "critical_decoy_salary_access", "site_domain": "127.0.0.1"},
+            headers=decoy_hdrs,
+            content=decoy_body_bytes,
         )
         assert decoy_res.status_code == 200
         decoy_body = decoy_res.json()
@@ -126,10 +160,19 @@ def test_employee_portal_auth_separation_and_decoy_isolation(tmp_path, monkeypat
         assert "decoy-trap.invalid" in serialized
 
         # 7. Arbitrary scenario ID rejected
+        bad_payload = {"scenario_id": "arbitrary_drop_table", "site_domain": "127.0.0.1"}
+        bad_hdrs, bad_body_bytes = _sign(
+            "ng_live_test_secret_123456",
+            "127.0.0.1",
+            "nonce-2",
+            method="POST",
+            path="/api/nexusguard/scenarios/execute",
+            payload=bad_payload,
+        )
         bad_sc = client.post(
             "/api/nexusguard/scenarios/execute",
-            headers=_sign("ng_live_test_secret_123456", "127.0.0.1", "nonce-2"),
-            json={"scenario_id": "arbitrary_drop_table", "site_domain": "127.0.0.1"},
+            headers=bad_hdrs,
+            content=bad_body_bytes,
         )
         assert bad_sc.status_code == 400
 
@@ -244,23 +287,41 @@ def test_full_end_to_end_nexusguard_containment_and_reset(tmp_path, monkeypatch)
             assert "Jordan Alvarez" not in str(schema_resp)
 
             # 2. Issue lab session on portal and execute Critical Decoy Access scenario
+            sess_payload = {"site_domain": "127.0.0.1", "source_ip": "198.51.100.77"}
+            sess_hdrs, sess_body = _sign(
+                api_key,
+                "127.0.0.1",
+                "sess-nonce-1",
+                method="POST",
+                path="/api/nexusguard/lab-session",
+                payload=sess_payload,
+            )
             sess_res = p_client.post(
                 "/api/nexusguard/lab-session",
-                headers=_sign(api_key, "127.0.0.1", "sess-nonce-1"),
-                json={"site_domain": "127.0.0.1", "source_ip": "198.51.100.77"},
+                headers=sess_hdrs,
+                content=sess_body,
             )
             assert sess_res.status_code == 200
             device_session_id = sess_res.json()["device_session_id"]
 
+            sc1_payload = {
+                "scenario_id": "critical_decoy_salary_access",
+                "site_domain": "127.0.0.1",
+                "device_session_id": device_session_id,
+                "source_ip": "198.51.100.77",
+            }
+            sc1_hdrs, sc1_body = _sign(
+                api_key,
+                "127.0.0.1",
+                "sc-nonce-1",
+                method="POST",
+                path="/api/nexusguard/scenarios/execute",
+                payload=sc1_payload,
+            )
             sc_res = p_client.post(
                 "/api/nexusguard/scenarios/execute",
-                headers=_sign(api_key, "127.0.0.1", "sc-nonce-1"),
-                json={
-                    "scenario_id": "critical_decoy_salary_access",
-                    "site_domain": "127.0.0.1",
-                    "device_session_id": device_session_id,
-                    "source_ip": "198.51.100.77",
-                },
+                headers=sc1_hdrs,
+                content=sc1_body,
             )
             assert sc_res.status_code == 200
             assert sc_res.json()["nexusguard_delivery"]["accepted"] is True
@@ -291,15 +352,24 @@ def test_full_end_to_end_nexusguard_containment_and_reset(tmp_path, monkeypatch)
             assert "Threat contained" in c_body["message"]
 
             # 4. Follow-up scenario execution with revoked session/blocked IP is rejected with 403!
+            f_payload = {
+                "scenario_id": "low_discovery_probe",
+                "site_domain": "127.0.0.1",
+                "device_session_id": device_session_id,
+                "source_ip": "198.51.100.77",
+            }
+            f_hdrs, f_body = _sign(
+                api_key,
+                "127.0.0.1",
+                "sc-nonce-2",
+                method="POST",
+                path="/api/nexusguard/scenarios/execute",
+                payload=f_payload,
+            )
             followup = p_client.post(
                 "/api/nexusguard/scenarios/execute",
-                headers=_sign(api_key, "127.0.0.1", "sc-nonce-2"),
-                json={
-                    "scenario_id": "low_discovery_probe",
-                    "site_domain": "127.0.0.1",
-                    "device_session_id": device_session_id,
-                    "source_ip": "198.51.100.77",
-                },
+                headers=f_hdrs,
+                content=f_body,
             )
             assert followup.status_code == 403
 
@@ -474,21 +544,88 @@ def test_placeholder_credentials_and_tokens_rejected(monkeypatch):
 
         missing_hdr = client.get("/api/nexusguard/capabilities")
         assert missing_hdr.status_code == 401
-        assert missing_hdr.headers.get("X-NexusGuard-Auth-Code") == "MISSING_AUTH_HEADERS"
+        assert missing_hdr.headers.get("X-NexusGuard-Auth-Code") == "MISSING_SIGNATURE"
 
-        wrong_domain = client.get(
+        bad_fmt_hdr = client.get(
             "/api/nexusguard/capabilities",
-            headers=_sign("ng_live_cap_check_secret_9876", "wrong-domain.vercel.app", "nonce-wrong-domain"),
+            headers={
+                "X-NexusGuard-Test-Timestamp": "not-an-int",
+                "X-NexusGuard-Test-Nonce": "fmt-1",
+                "X-NexusGuard-Test-Signature": "deadbeef",
+                "X-NexusGuard-Test-Sig-Version": "v2",
+                "X-NexusGuard-Site-Domain": "nexus-guard-emp.vercel.app",
+            },
         )
+        assert bad_fmt_hdr.status_code == 401
+        assert bad_fmt_hdr.headers.get("X-NexusGuard-Auth-Code") == "INVALID_REQUEST_FORMAT"
+
+        expired_hdrs, _ = _sign(
+            "ng_live_cap_check_secret_9876",
+            "nexus-guard-emp.vercel.app",
+            "nonce-expired",
+            method="GET",
+            path="/api/nexusguard/capabilities",
+            timestamp=str(int(time.time()) - 300),
+        )
+        expired_res = client.get("/api/nexusguard/capabilities", headers=expired_hdrs)
+        assert expired_res.status_code == 401
+        assert expired_res.headers.get("X-NexusGuard-Auth-Code") == "EXPIRED_TIMESTAMP"
+
+        wrong_key_hdrs, _ = _sign(
+            "ng_live_wrong_key_secret_0000",
+            "nexus-guard-emp.vercel.app",
+            "nonce-wrong-key",
+            method="GET",
+            path="/api/nexusguard/capabilities",
+        )
+        wrong_key_res = client.get("/api/nexusguard/capabilities", headers=wrong_key_hdrs)
+        assert wrong_key_res.status_code == 401
+        assert wrong_key_res.headers.get("X-NexusGuard-Auth-Code") == "INVALID_SIGNATURE"
+
+        wrong_domain_hdrs, _ = _sign(
+            "ng_live_cap_check_secret_9876",
+            "wrong-domain.vercel.app",
+            "nonce-wrong-domain",
+            method="GET",
+            path="/api/nexusguard/capabilities",
+        )
+        wrong_domain = client.get("/api/nexusguard/capabilities", headers=wrong_domain_hdrs)
         assert wrong_domain.status_code == 401
         assert wrong_domain.headers.get("X-NexusGuard-Auth-Code") == "SITE_DOMAIN_MISMATCH"
 
-        valid_cap = client.get(
-            "/api/nexusguard/capabilities",
-            headers=_sign("ng_live_cap_check_secret_9876", "nexus-guard-emp.vercel.app", "nonce-valid-cap"),
+        valid_hdrs, _ = _sign(
+            "ng_live_cap_check_secret_9876",
+            "nexus-guard-emp.vercel.app",
+            "nonce-valid-cap",
+            method="GET",
+            path="/api/nexusguard/capabilities",
         )
+        valid_cap = client.get("/api/nexusguard/capabilities", headers=valid_hdrs)
         assert valid_cap.status_code == 200
         cap_json = valid_cap.json()
         assert cap_json["ready"] is True
         assert cap_json["integration_version"] == "2.0.0"
         assert cap_json["os_shell_access"] is False
+
+        # Replayed nonce rejected
+        replay_res = client.get("/api/nexusguard/capabilities", headers=valid_hdrs)
+        assert replay_res.status_code == 401
+        assert replay_res.headers.get("X-NexusGuard-Auth-Code") == "REPLAY_NONCE_REJECTED"
+
+        # Modified request body rejected with INVALID_SIGNATURE
+        tamper_payload = {"site_domain": "nexus-guard-emp.vercel.app", "source_ip": "198.51.100.77"}
+        tamper_hdrs, _ = _sign(
+            "ng_live_cap_check_secret_9876",
+            "nexus-guard-emp.vercel.app",
+            "nonce-tamper-body",
+            method="POST",
+            path="/api/nexusguard/lab-session",
+            payload=tamper_payload,
+        )
+        tamper_res = client.post(
+            "/api/nexusguard/lab-session",
+            headers=tamper_hdrs,
+            json={"site_domain": "nexus-guard-emp.vercel.app", "source_ip": "198.51.100.99"},
+        )
+        assert tamper_res.status_code == 401
+        assert tamper_res.headers.get("X-NexusGuard-Auth-Code") == "INVALID_SIGNATURE"

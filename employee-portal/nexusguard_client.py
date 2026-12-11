@@ -97,14 +97,33 @@ class EmployeePortalNexusGuardClient:
         return bool(self.api_key and self.ingest_url)
 
     def _signing_secrets(self) -> list[str]:
-        """Allowed HMAC signing secrets (SHA256(NEXUSGUARD_API_KEY) + optional LAB_CONSOLE_SHARED_SECRET)."""
+        """Allowed HMAC signing secrets (SHA256(NEXUSGUARD_API_KEY), optional PREVIOUS key for rotation, optional LAB_CONSOLE_SHARED_SECRET)."""
         secrets_list: list[str] = []
         if self.api_key:
             secrets_list.append(hashlib.sha256(self.api_key.encode("utf-8")).hexdigest())
+        prev_key = os.getenv("NEXUSGUARD_PREVIOUS_API_KEY", "").strip().strip('"').strip("'")
+        if prev_key and not _is_placeholder(prev_key) and prev_key.startswith("ng_live_"):
+            prev_digest = hashlib.sha256(prev_key.encode("utf-8")).hexdigest()
+            if prev_digest not in secrets_list:
+                secrets_list.append(prev_digest)
         lab_secret = os.getenv("LAB_CONSOLE_SHARED_SECRET", "").strip()
-        if lab_secret:
+        if lab_secret and lab_secret not in secrets_list:
             secrets_list.append(lab_secret)
         return secrets_list
+
+    @staticmethod
+    def canonical_path(raw_path: str) -> str:
+        path = urlparse(raw_path or "/").path or "/"
+        for prefix in ("/demo", "/employee", "/api/index"):
+            if path == prefix:
+                path = "/"
+                break
+            if path.startswith(prefix + "/"):
+                path = path[len(prefix):]
+                break
+        if path != "/" and path.endswith("/"):
+            path = path.rstrip("/")
+        return path
 
     def verify_signed_request_detailed(
         self,
@@ -113,8 +132,12 @@ class EmployeePortalNexusGuardClient:
         nonce: str,
         signature: str,
         domain: str,
+        method: str = "GET",
+        path: str = "/",
+        body: bytes = b"",
+        sig_version: str = "v2",
     ) -> Tuple[bool, str, str]:
-        """Verify HMAC-SHA256 signature and return (ok, error_code, detail_message)."""
+        """Verify canonical v2 HMAC-SHA256 signature and return (ok, error_code, detail_message)."""
         signing_secrets = self._signing_secrets()
         if not signing_secrets:
             return (
@@ -122,20 +145,31 @@ class EmployeePortalNexusGuardClient:
                 "INTEGRATION_NOT_CONFIGURED",
                 "Target integration credential (NEXUSGUARD_API_KEY) is not configured on this portal.",
             )
-        if not timestamp or not nonce or not signature:
+        clean_sig = (signature or "").strip().lower()
+        clean_ts = (timestamp or "").strip()
+        clean_nonce = (nonce or "").strip()
+        if not clean_sig or not clean_ts or not clean_nonce:
             return (
                 False,
-                "MISSING_AUTH_HEADERS",
-                "Missing X-NexusGuard-Test-* integration authentication headers.",
+                "MISSING_SIGNATURE",
+                "Missing X-NexusGuard-Test-Signature, Timestamp, or Nonce header.",
+            )
+        clean_version = (sig_version or "v2").strip().lower()
+        if clean_version != "v2" or not clean_ts.isdigit() or len(clean_sig) != 64:
+            return (
+                False,
+                "INVALID_REQUEST_FORMAT",
+                "Malformed HMAC authentication headers or unsupported signature format.",
             )
         try:
-            ts_int = int(timestamp)
+            int(clean_sig, 16)
         except ValueError:
             return (
                 False,
-                "INVALID_TIMESTAMP",
-                "Invalid signed request timestamp.",
+                "INVALID_REQUEST_FORMAT",
+                "Malformed hex signature format.",
             )
+        ts_int = int(clean_ts)
         now_ts = int(datetime.now(timezone.utc).timestamp())
         if abs(now_ts - ts_int) > 120:
             return (
@@ -146,17 +180,28 @@ class EmployeePortalNexusGuardClient:
         normalized_domain = (domain or "").strip().lower()
         if "://" in normalized_domain:
             normalized_domain = (urlparse(normalized_domain).hostname or "").strip().lower()
-        if self.site_domain and normalized_domain and normalized_domain != self.site_domain:
+        if not normalized_domain:
+            return (
+                False,
+                "INVALID_REQUEST_FORMAT",
+                "Missing or invalid X-NexusGuard-Site-Domain header.",
+            )
+        if self.site_domain and normalized_domain != self.site_domain:
             return (
                 False,
                 "SITE_DOMAIN_MISMATCH",
                 "Target site domain header does not match configured NEXUSGUARD_SITE_DOMAIN.",
             )
 
-        msg = f"{timestamp}.{nonce}.{domain}".encode("utf-8")
+        norm_method = (method or "GET").strip().upper()
+        norm_path = self.canonical_path(path)
+        body_digest = hashlib.sha256(body or b"").hexdigest()
+        msg = (
+            f"{clean_ts}.{clean_nonce}.{normalized_domain}.{norm_method}.{norm_path}.{body_digest}"
+        ).encode("utf-8")
         for secret in signing_secrets:
             expected = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
-            if hmac.compare_digest(expected, signature):
+            if hmac.compare_digest(expected, clean_sig):
                 return (True, "OK", "Authenticated")
         return (
             False,
@@ -171,6 +216,10 @@ class EmployeePortalNexusGuardClient:
         nonce: str,
         signature: str,
         domain: str,
+        method: str = "GET",
+        path: str = "/",
+        body: bytes = b"",
+        sig_version: str = "v2",
     ) -> bool:
         """Verify HMAC-SHA256 signature from NexusGuard backend or authorized Attack Console."""
         ok, _, _ = self.verify_signed_request_detailed(
@@ -178,6 +227,10 @@ class EmployeePortalNexusGuardClient:
             nonce=nonce,
             signature=signature,
             domain=domain,
+            method=method,
+            path=path,
+            body=body,
+            sig_version=sig_version,
         )
         return ok
 
