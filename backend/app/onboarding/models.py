@@ -45,6 +45,7 @@ class MonitoredSite(AuthBase):
         index=True,
     )
     name = Column(String(128), nullable=False)
+    description = Column(String(512), nullable=True)
     url = Column(String(512), nullable=False)
     domain = Column(String(255), nullable=False, index=True)
     runtime = Column(String(64), nullable=False)
@@ -52,6 +53,7 @@ class MonitoredSite(AuthBase):
     # Domain ownership verification
     verification_method = Column(String(32), default="well_known", nullable=False)
     verification_token = Column(String(128), nullable=False)
+    verification_token_expires_at = Column(DateTime(timezone=True), nullable=True)
     domain_verified = Column(Boolean, default=False, nullable=False)
     domain_verified_at = Column(DateTime(timezone=True), nullable=True)
     last_verification_error = Column(String(512), nullable=True)

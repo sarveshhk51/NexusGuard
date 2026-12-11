@@ -4,7 +4,7 @@ metadata-only schema snapshots, rate limiting, and audit logging.
 """
 
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import os
@@ -175,12 +175,16 @@ class OnboardingService:
             "id": site.id,
             "tenant_id": site.tenant_id,
             "name": site.name,
+            "description": site.description,
             "url": site.url,
             "domain": site.domain,
             "runtime": site.runtime,
             "runtime_label": SUPPORTED_RUNTIMES.get(site.runtime, site.runtime),
             "verification_method": site.verification_method,
             "verification_token": site.verification_token if not site.domain_verified else None,
+            "verification_token_expires_at": (
+                _utc_iso(site.verification_token_expires_at) if not site.domain_verified else None
+            ),
             "verification_record": (
                 f"_nexusguard-challenge.{site.domain}"
                 if site.verification_method == "dns_txt"
@@ -231,6 +235,7 @@ class OnboardingService:
         url: str,
         runtime: str,
         verification_method: str = "well_known",
+        description: Optional[str] = None,
     ) -> MonitoredSite:
         if runtime not in SUPPORTED_RUNTIMES:
             raise ValueError("Unsupported integration runtime selected.")
@@ -239,6 +244,7 @@ class OnboardingService:
 
         normalized_url, domain, is_local = validate_and_normalize_site_url(url)
         clean_name = (name or "").strip() or domain
+        clean_desc = (description or "").strip() or None
 
         existing = (
             self.db.query(MonitoredSite)
@@ -248,17 +254,20 @@ class OnboardingService:
         if existing:
             raise ValueError(f"Domain '{domain}' is already registered in this workspace.")
 
+        now = datetime.now(timezone.utc)
         site = MonitoredSite(
             tenant_id=tenant_id,
             created_by_user_id=user_id,
             name=clean_name,
+            description=clean_desc,
             url=normalized_url,
             domain=domain,
             runtime=runtime,
             verification_method=verification_method,
             verification_token=secrets.token_urlsafe(24),
-            domain_verified=True,
-            domain_verified_at=datetime.now(timezone.utc),
+            verification_token_expires_at=None if is_local else now + timedelta(hours=24),
+            domain_verified=is_local,
+            domain_verified_at=now if is_local else None,
             onboarding_state="not_configured",
             health_status="Not connected",
             is_authorized_demo_lab=is_local,
@@ -285,10 +294,21 @@ class OnboardingService:
         user_id: int,
         verifier_fn: Callable[[MonitoredSite], Tuple[bool, str]] = verify_domain_challenge,
     ) -> Tuple[bool, str]:
+        now = datetime.now(timezone.utc)
+        expires_at = site.verification_token_expires_at
+        if expires_at is not None:
+            exp_utc = expires_at if expires_at.tzinfo else expires_at.replace(tzinfo=timezone.utc)
+            if exp_utc < now:
+                msg = "Verification token has expired. Regenerate a fresh verification token and update your target."
+                site.last_verification_error = msg
+                self.db.commit()
+                self.db.refresh(site)
+                return False, msg
+
         ok, message = verifier_fn(site)
         if ok:
             site.domain_verified = True
-            site.domain_verified_at = datetime.now(timezone.utc)
+            site.domain_verified_at = now
             site.last_verification_error = None
             self.record_audit(
                 tenant_id=site.tenant_id,
@@ -302,6 +322,24 @@ class OnboardingService:
         self.db.commit()
         self.db.refresh(site)
         return ok, message
+
+    def regenerate_verification_token(self, site: MonitoredSite, *, user_id: int) -> MonitoredSite:
+        now = datetime.now(timezone.utc)
+        site.verification_token = secrets.token_urlsafe(24)
+        site.verification_token_expires_at = now + timedelta(hours=24)
+        site.domain_verified = False
+        site.domain_verified_at = None
+        site.last_verification_error = None
+        self.record_audit(
+            tenant_id=site.tenant_id,
+            user_id=user_id,
+            site_id=site.id,
+            action="VERIFICATION_TOKEN_ROTATED",
+            detail=f"Generated fresh verification token for domain={site.domain}",
+        )
+        self.db.commit()
+        self.db.refresh(site)
+        return site
 
     def issue_api_key(self, site: MonitoredSite, *, user_id: int) -> Tuple[IngestionApiKey, str]:
         existing_active = self.get_active_key_for_user(user_id)

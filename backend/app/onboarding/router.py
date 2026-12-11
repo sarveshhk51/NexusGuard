@@ -28,6 +28,7 @@ router = APIRouter(prefix="/api/sites", tags=["Website Onboarding & Credentials"
 
 class SiteCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
+    description: Optional[str] = Field(default=None, max_length=512)
     url: str = Field(..., min_length=4, max_length=512)
     runtime: str = Field(default="nodejs-express", max_length=64)
     verification_method: str = Field(default="well_known", pattern="^(well_known|dns_txt)$")
@@ -84,6 +85,7 @@ def register_site(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             name=payload.name,
+            description=payload.description,
             url=payload.url,
             runtime=payload.runtime,
             verification_method=payload.verification_method,
@@ -130,6 +132,20 @@ async def delete_site_deployment(
 
     await ws_manager.close_site_connections(current_user.tenant_id, site_id)
     return result
+
+
+@router.post("/{site_id}/verification-token", summary="Generate a fresh short-lived domain verification token")
+def regenerate_site_verification_token(
+    site_id: int,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    service = OnboardingService(db)
+    site = service.get_site(site_id, current_user.tenant_id)
+    if not site:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Site not found.")
+    updated = service.regenerate_verification_token(site, user_id=current_user.id)
+    return {"site": service.serialize_site(updated)}
 
 
 @router.post("/{site_id}/verify-domain", summary="Verify domain ownership via DNS TXT or well-known file")

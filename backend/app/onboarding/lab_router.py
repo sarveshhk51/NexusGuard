@@ -222,6 +222,53 @@ def _sanitize_decoy_only_response(raw_body: Dict[str, Any], scenario_id: str) ->
     return cleaned
 
 
+@router.get("/targets", summary="List registered targets in this workspace for Attack Console selection")
+def list_lab_targets(
+    auth: Tuple[IngestionApiKey, MonitoredSite] = Depends(authenticate_ingestion_request),
+    db: Session = Depends(get_db),
+):
+    _, auth_site = auth
+    onb = OnboardingService(db)
+    sites = (
+        db.query(MonitoredSite)
+        .filter(MonitoredSite.tenant_id == auth_site.tenant_id)
+        .order_by(MonitoredSite.id.asc())
+        .all()
+    )
+    items: List[Dict[str, Any]] = []
+    for s in sites:
+        serialized = onb.serialize_site(s)
+        active_key = onb.get_active_key_for_site(s.id, s.tenant_id)
+        verified = bool(s.domain_verified or s.is_authorized_demo_lab)
+        has_key = active_key is not None
+        if not verified:
+            reason = "Domain ownership not yet verified in Onboarding."
+        elif not has_key:
+            reason = "No active integration key provisioned for this target."
+        else:
+            reason = "Verified and ready to attach."
+        items.append(
+            {
+                "id": s.id,
+                "name": s.name,
+                "description": s.description,
+                "url": (s.demo_test_base_url or s.url) if s.is_authorized_demo_lab else s.url,
+                "domain": s.domain,
+                "runtime": s.runtime,
+                "domain_verified": bool(s.domain_verified),
+                "verified_for_lab": verified,
+                "onboarding_state": s.onboarding_state,
+                "health_status": serialized.get("health_status"),
+                "last_heartbeat_at": serialized.get("last_heartbeat_at"),
+                "has_active_key": has_key,
+                "active_key_prefix": active_key.key_prefix if active_key else None,
+                "integration_ready": bool(verified and has_key),
+                "status_reason": reason,
+            }
+        )
+    return {"tenant_id": auth_site.tenant_id, "targets": items}
+
+
 @router.post("/connect", summary="Connect Attack Console via NexusGuard backend without exposing DB scope or initial data")
 async def lab_connect_target(
     payload: LabConnectRequest,
