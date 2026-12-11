@@ -48,6 +48,12 @@ logging.basicConfig(
 logger = logging.getLogger("nexusguard.main")
 
 
+_OFFICIAL_VERCEL_ORIGINS = (
+    "https://nexusguard-main.vercel.app",
+    "https://nexus-guard-emp.vercel.app",
+    "https://nexus-guard-attack-console.vercel.app",
+)
+
 _PLACEHOLDER_ORIGIN_MARKERS = (
     "your-main-portal.vercel.app",
     "your-employee-portal.vercel.app",
@@ -104,6 +110,11 @@ def resolve_allowed_origins() -> List[str]:
             origin = val if val.startswith("http") else f"https://{val}"
             if origin not in origins:
                 origins.append(origin)
+
+    if IS_PRODUCTION and os.getenv("RENDER_SERVICE_ID", "").strip() == "srv-dce2fonavr4c738lsb40":
+        for official_origin in _OFFICIAL_VERCEL_ORIGINS:
+            if official_origin not in origins:
+                origins.append(official_origin)
     return origins
 
 
