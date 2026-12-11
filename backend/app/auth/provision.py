@@ -6,8 +6,11 @@ Usage (from backend/):
 
 import argparse
 import getpass
+import logging
 import os
 import sys
+
+logger = logging.getLogger("nexusguard.auth.provision")
 
 from app.auth.models import User
 from app.auth.service import AuthService
@@ -20,11 +23,12 @@ from app.compat.database_adapter import (
 
 def bootstrap_admin_from_env() -> None:
     """
-    Optional deployment-time provisioning hook:
-    When NEXUSGUARD_BOOTSTRAP_ADMIN_EMAIL and NEXUSGUARD_BOOTSTRAP_ADMIN_PASSWORD are set
-    and no users exist in the database yet, creates the initial admin user automatically.
+    Controlled deployment-time provisioning hook:
+    When NEXUSGUARD_BOOTSTRAP_ADMIN_EMAIL and NEXUSGUARD_BOOTSTRAP_ADMIN_PASSWORD are set,
+    ensures that administrator account exists in PostgreSQL without overwriting unrelated users.
+    Never exposes or hardcodes credentials.
     """
-    email = os.getenv("NEXUSGUARD_BOOTSTRAP_ADMIN_EMAIL", "").strip()
+    email = os.getenv("NEXUSGUARD_BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
     password = os.getenv("NEXUSGUARD_BOOTSTRAP_ADMIN_PASSWORD", "")
     if not email or not password:
         return
@@ -32,10 +36,12 @@ def bootstrap_admin_from_env() -> None:
     full_name = os.getenv("NEXUSGUARD_BOOTSTRAP_ADMIN_NAME", "SOC Administrator")
     tenant_slug = os.getenv("NEXUSGUARD_BOOTSTRAP_TENANT_SLUG", "default")
     tenant_name = os.getenv("NEXUSGUARD_BOOTSTRAP_TENANT_NAME", "NexusGuard Primary")
+    sync_password = os.getenv("NEXUSGUARD_BOOTSTRAP_ADMIN_SYNC", "false").strip().lower() == "true"
 
     db = MetadataSessionLocal()
     try:
-        if db.query(User).count() > 0:
+        existing = db.query(User).filter(User.email == email).first()
+        if existing and not sync_password:
             return
         AuthService(db).provision_user(
             email=email,
@@ -44,7 +50,11 @@ def bootstrap_admin_from_env() -> None:
             tenant_slug=tenant_slug,
             tenant_name=tenant_name,
             role="admin",
+            update_password=sync_password,
         )
+        logger.info("Verified bootstrap administrator account (%s).", email)
+    except ValueError as exc:
+        logger.warning("Skipping bootstrap administrator provisioning for %s: %s", email, exc)
     finally:
         db.close()
 

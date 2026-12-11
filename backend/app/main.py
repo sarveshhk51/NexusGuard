@@ -48,10 +48,18 @@ logging.basicConfig(
 logger = logging.getLogger("nexusguard.main")
 
 
+_PLACEHOLDER_ORIGIN_MARKERS = (
+    "your-main-portal.vercel.app",
+    "your-employee-portal.vercel.app",
+    "your-attack-console.vercel.app",
+    "your-nexusguard-backend.onrender.com",
+)
+
+
 def resolve_allowed_origins() -> List[str]:
     """
     Resolve explicit allowed CORS & WebSocket origins.
-    Wildcard '*' is intentionally rejected when credentialed cookies/WS are enabled.
+    Wildcard '*' and template placeholder URLs are intentionally rejected.
     """
     default_origins = (
         ""
@@ -73,6 +81,9 @@ def resolve_allowed_origins() -> List[str]:
             continue
         if cleaned == "*":
             logger.warning("Ignoring wildcard '*' in CORS_ORIGINS because credentialed auth is enabled.")
+            continue
+        if any(marker in cleaned.lower() for marker in _PLACEHOLDER_ORIGIN_MARKERS):
+            logger.warning("Ignoring placeholder origin '%s' in CORS_ORIGINS; replace with deployed domain.", cleaned)
             continue
         if cleaned not in origins:
             origins.append(cleaned)
@@ -145,6 +156,13 @@ async def lifespan(app: FastAPI):
             "AUTH_SESSION_SECRET / SECRET_KEY is not set in production; "
             "set a strong secret in Render environment variables."
         )
+    if IS_PRODUCTION:
+        raw_cors = os.getenv("CORS_ORIGINS", "").strip()
+        if not raw_cors and not ALLOWED_ORIGIN_REGEX and not os.getenv("FRONTEND_ORIGINS", "").strip():
+            logger.warning(
+                "CORS_ORIGINS is unset in production; browser requests from Vercel will fail preflight "
+                "until your Vercel origin(s) are added to CORS_ORIGINS or CORS_ORIGIN_REGEX."
+            )
 
     worker_task = None
     if os.getenv("ENABLE_IN_PROCESS_WORKER", "false").strip().lower() == "true":

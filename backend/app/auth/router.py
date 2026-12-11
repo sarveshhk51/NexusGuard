@@ -5,6 +5,7 @@ Public registration/signup is intentionally omitted.
 """
 
 from datetime import datetime
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -40,9 +41,15 @@ class AuthenticatedUserDTO(BaseModel):
 class AuthSessionResponse(BaseModel):
     user: AuthenticatedUserDTO
     expires_at: datetime
+    access_token: Optional[str] = None
 
 
-def _build_auth_response(db: Session, user: User, expires_at: datetime) -> AuthSessionResponse:
+def _build_auth_response(
+    db: Session,
+    user: User,
+    expires_at: datetime,
+    access_token: Optional[str] = None,
+) -> AuthSessionResponse:
     tenant = db.query(Tenant).filter(Tenant.id == user.tenant_id).first()
     return AuthSessionResponse(
         user=AuthenticatedUserDTO(
@@ -54,6 +61,7 @@ def _build_auth_response(db: Session, user: User, expires_at: datetime) -> AuthS
             tenant_name=tenant.name if tenant else "Default Workspace",
         ),
         expires_at=expires_at,
+        access_token=access_token,
     )
 
 
@@ -101,7 +109,7 @@ def login(
         max_age=SESSION_TTL_MINUTES * 60,
         path="/",
     )
-    return _build_auth_response(db, user, session.expires_at)
+    return _build_auth_response(db, user, session.expires_at, access_token=raw_token)
 
 
 @router.post(
