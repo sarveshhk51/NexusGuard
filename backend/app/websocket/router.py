@@ -8,7 +8,7 @@ import re
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import authenticate_websocket
+from app.auth.dependencies import authenticate_websocket_with_session
 from app.auth.security import IS_PRODUCTION
 from app.compat.database import get_db
 from app.websocket.manager import ws_manager
@@ -48,10 +48,11 @@ async def alerts_websocket_endpoint(
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Origin not allowed")
         return
 
-    user = authenticate_websocket(websocket, db)
-    if not user:
+    auth_pair = authenticate_websocket_with_session(websocket, db)
+    if not auth_pair:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Authentication required")
         return
+    user, session = auth_pair
 
     site_id_param = websocket.query_params.get("site_id")
     scoped_site_id = None
@@ -71,7 +72,13 @@ async def alerts_websocket_endpoint(
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized site scope")
             return
 
-    await ws_manager.connect(websocket, tenant_id=user.tenant_id, site_id=scoped_site_id)
+    await ws_manager.connect(
+        websocket,
+        tenant_id=user.tenant_id,
+        site_id=scoped_site_id,
+        user_id=user.id,
+        session_id=session.id,
+    )
     try:
         while True:
             data = await websocket.receive_text()

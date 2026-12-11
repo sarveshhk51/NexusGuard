@@ -40,6 +40,7 @@ from app.websocket.router import router as websocket_router
 from app.defense.router import router as defense_router
 from app.defense.middleware import IPContainmentMiddleware
 from app.devices.router import router as devices_router
+from app.incidents.router import router as incidents_router
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
@@ -235,6 +236,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=["X-NexusGuard-Session-Status", "X-Attachment-State"],
 )
 
 # 3. Mount Routers
@@ -248,6 +250,7 @@ app.include_router(security_events_router)
 app.include_router(websocket_router)
 app.include_router(defense_router)
 app.include_router(devices_router)
+app.include_router(incidents_router)
 
 
 @app.get("/", include_in_schema=False)

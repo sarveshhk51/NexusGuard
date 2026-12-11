@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.auth.dependencies import get_current_user, require_roles
 from app.auth.models import User
 from app.compat.database import get_db
+from app.incidents.service import ACTIVE_ATTACK_STATES, IncidentService
 from app.onboarding.service import (
     OnboardingService,
     SUPPORTED_RUNTIMES,
@@ -436,7 +437,7 @@ def test_site_connection(
 
 
 @router.post("/{site_id}/incident", summary="Explicitly confirm or clear a verified security incident")
-def set_site_incident(
+async def set_site_incident(
     site_id: int,
     payload: IncidentConfirmRequest,
     current_user: User = Depends(require_roles("admin", "analyst")),
@@ -447,18 +448,168 @@ def set_site_incident(
     if not site:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Site not found.")
 
-    site.incident_confirmed = payload.confirmed
-    site.incident_note = (payload.note or "").strip() or None
+    inc_svc = IncidentService(db)
+    active_inc = inc_svc.get_active_incident(site.tenant_id, site.id)
+
+    if payload.confirmed:
+        if not active_inc or active_inc.status not in ACTIVE_ATTACK_STATES:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot confirm incident: no active attack detected for this target.",
+            )
+        if active_inc.status in ("Confirmed", "Controlled", "Safe", "Resolved"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Incident cannot be confirmed while in '{active_inc.status}' state.",
+            )
+        updated_inc = inc_svc.transition_incident(
+            incident=active_inc,
+            target_status="Confirmed",
+            actor=current_user,
+            note=payload.note,
+        )
+    else:
+        if active_inc and active_inc.status in ACTIVE_ATTACK_STATES:
+            updated_inc = inc_svc.transition_incident(
+                incident=active_inc,
+                target_status="Safe",
+                actor=current_user,
+                note=payload.note or "Incident declared safe by operator.",
+            )
+        else:
+            site.incident_confirmed = False
+            site.incident_note = None
+            updated_inc = active_inc
+
     service.record_audit(
         tenant_id=site.tenant_id,
         user_id=current_user.id,
         site_id=site.id,
         action="INCIDENT_CONFIRMED" if payload.confirmed else "INCIDENT_CLEARED",
-        detail=f"site={site.domain} note={site.incident_note or 'none'}",
+        detail=f"site={site.domain} note={(payload.note or '').strip() or 'none'}",
     )
     db.commit()
     db.refresh(site)
-    return service.serialize_site(site)
+
+    serialized_site = service.serialize_site(site)
+    if updated_inc is not None:
+        await ws_manager.broadcast_json(
+            {
+                "type": "incident_updated",
+                "incident": inc_svc.serialize_incident(updated_inc, include_history=True),
+                "site": serialized_site,
+            },
+            tenant_id=site.tenant_id,
+            site_id=site.id,
+        )
+    await ws_manager.broadcast_json(
+        {"type": "site_status", "site": serialized_site},
+        tenant_id=site.tenant_id,
+        site_id=site.id,
+    )
+    return serialized_site
+
+
+@router.post("/{site_id}/integration-diagnostic", summary="Run a non-secret integration diagnostic during an active attack")
+async def run_site_integration_diagnostic(
+    site_id: int,
+    current_user: User = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+):
+    service = OnboardingService(db)
+    site = service.get_site(site_id, current_user.tenant_id)
+    if not site:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Site not found.")
+
+    inc_svc = IncidentService(db)
+    active_inc = inc_svc.get_active_incident(site.tenant_id, site.id)
+    if not active_inc or active_inc.status not in ("Attack Detected", "Investigation", "Confirmed", "Contained"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Integration diagnostics are only available during an active, non-controlled attack incident.",
+        )
+
+    active_key = service.get_active_key_for_site(site.id, site.tenant_id)
+    checks = [
+        {
+            "check": "domain_verification",
+            "ok": bool(site.domain_verified),
+            "detail": f"Domain verification {'passed' if site.domain_verified else 'pending'} for {site.domain}",
+        },
+        {
+            "check": "ingestion_credential",
+            "ok": active_key is not None,
+            "detail": (
+                f"Active ingestion credential prefix {active_key.key_prefix}*** present"
+                if active_key
+                else "No active ingestion credential configured"
+            ),
+        },
+        {
+            "check": "heartbeat_telemetry",
+            "ok": site.last_heartbeat_at is not None,
+            "detail": (
+                f"Last heartbeat recorded at {site.last_heartbeat_at.isoformat()}"
+                if site.last_heartbeat_at
+                else "No authenticated heartbeat received yet"
+            ),
+        },
+    ]
+
+    capability_ok = False
+    capability_detail = "Target capability probe skipped (no active key or remote endpoint)."
+    if active_key and (site.demo_test_base_url or site.url):
+        try:
+            safe_base = resolve_site_target_base_url(site)
+            cap_headers, _ = build_signed_request(
+                key_hash=active_key.key_hash,
+                domain=site.domain,
+                method="GET",
+                url_or_path="/api/nexusguard/capabilities",
+                payload=None,
+            )
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+                resp = await client.get(f"{safe_base}/api/nexusguard/capabilities", headers=cap_headers)
+            if resp.status_code == 200:
+                capability_ok = True
+                body = resp.json() if resp.content else {}
+                capability_detail = (
+                    f"Authenticated capability handshake HTTP 200 (version {body.get('integration_version', 'unknown')})"
+                )
+            else:
+                capability_detail = f"Capability handshake returned HTTP {resp.status_code}"
+        except Exception as exc:
+            capability_detail = f"Target capability probe unreachable: {exc.__class__.__name__}"
+
+    checks.append(
+        {
+            "check": "capability_handshake",
+            "ok": capability_ok,
+            "detail": capability_detail,
+        }
+    )
+
+    inc_svc.record_diagnostic_run(
+        incident=active_inc,
+        actor=current_user,
+        note=f"Integration diagnostic executed ({sum(1 for c in checks if c['ok'])}/{len(checks)} checks passed).",
+    )
+    service.record_audit(
+        tenant_id=site.tenant_id,
+        user_id=current_user.id,
+        site_id=site.id,
+        action="INTEGRATION_DIAGNOSTIC_RUN",
+        detail=f"site={site.domain} passed={sum(1 for c in checks if c['ok'])}/{len(checks)}",
+    )
+    db.commit()
+
+    return {
+        "status": "completed",
+        "site_id": site.id,
+        "domain": site.domain,
+        "checks": checks,
+        "incident": inc_svc.serialize_incident(active_inc, include_history=True),
+    }
 
 
 @router.post("/{site_id}/mark-healthy", summary="Resolve active threats/alerts and restore website health to Healthy")
@@ -510,6 +661,7 @@ async def mark_site_healthy(
     site.incident_confirmed = False
     site.incident_note = None
     site.last_error = None
+    IncidentService(db).resolve_active_for_mark_healthy(site=site, actor=current_user)
     if site.last_heartbeat_at is not None:
         site.health_status = "Healthy"
     site.health_status = compute_site_health(site, db, now=now)

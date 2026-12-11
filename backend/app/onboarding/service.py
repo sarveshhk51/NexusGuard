@@ -16,7 +16,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from sqlalchemy.orm import Session
 
-from app.onboarding.health import compute_site_health
+from app.incidents.service import IncidentService
+from app.onboarding.health import compute_connection_status, compute_site_health
 from app.onboarding.models import (
     IngestionApiKey,
     MonitoredSite,
@@ -232,6 +233,8 @@ class OnboardingService:
             self.db.refresh(site)
 
         active_key = self.get_active_key_for_site(site.id, site.tenant_id)
+        inc_svc = IncidentService(self.db)
+        active_inc = inc_svc.get_active_incident(site.tenant_id, site.id)
         return {
             "id": site.id,
             "tenant_id": site.tenant_id,
@@ -259,9 +262,11 @@ class OnboardingService:
             "last_verification_error": site.last_verification_error,
             "onboarding_state": site.onboarding_state,
             "health_status": computed_health,
+            "connection_status": compute_connection_status(site),
             "deployment_confirmed": site.deployment_confirmed,
             "incident_confirmed": site.incident_confirmed,
             "incident_note": site.incident_note,
+            "active_incident": inc_svc.serialize_incident(active_inc),
             "last_heartbeat_at": _utc_iso(site.last_heartbeat_at),
             "last_event_at": _utc_iso(site.last_event_at),
             "last_error": site.last_error,
@@ -869,6 +874,20 @@ class OnboardingService:
 
         site.incident_confirmed = False
         site.incident_note = None
+        from app.incidents.models import SiteIncident
+        if ambiguous_events == 0:
+            open_inc = (
+                self.db.query(SiteIncident)
+                .filter(
+                    SiteIncident.tenant_id == site.tenant_id,
+                    SiteIncident.site_id == site.id,
+                    SiteIncident.status != "Resolved",
+                )
+                .all()
+            )
+            for inc in open_inc:
+                inc.status = "Resolved"
+                inc.resolved_at = datetime.now(timezone.utc)
         site.health_status = compute_site_health(site, self.db)
 
         self.record_audit(

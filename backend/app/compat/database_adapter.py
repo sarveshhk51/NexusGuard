@@ -443,6 +443,13 @@ def _ensure_schema_migrations(eng: Engine) -> None:
         "is_authorized_demo_lab": f"BOOLEAN NOT NULL DEFAULT {bool_false}",
         "demo_test_base_url": "VARCHAR(512)",
     }
+    user_extra_columns = {
+        "active_session_id": "VARCHAR(36)",
+    }
+    session_extra_columns = {
+        "revocation_reason": "VARCHAR(64)",
+        "superseded_by_session_id": "VARCHAR(36)",
+    }
     if_not_exists = "IF NOT EXISTS " if is_postgres else ""
     with eng.begin() as conn:
         for table_name in tables_needing_tenant:
@@ -486,11 +493,46 @@ def _ensure_schema_migrations(eng: Engine) -> None:
                         text(f"ALTER TABLE nexusguard_blocked_ips ADD COLUMN {if_not_exists}{col_name} {col_def}")
                     )
 
-        # Composite performance indexes (safe idempotent creation for SQLite and Supabase PostgreSQL)
+        if inspector.has_table("nexusguard_users"):
+            u_cols = {col["name"] for col in inspector.get_columns("nexusguard_users")}
+            for col_name, col_def in user_extra_columns.items():
+                if col_name not in u_cols:
+                    conn.execute(
+                        text(f"ALTER TABLE nexusguard_users ADD COLUMN {if_not_exists}{col_name} {col_def}")
+                    )
+
+        if inspector.has_table("nexusguard_sessions"):
+            s_cols = {col["name"] for col in inspector.get_columns("nexusguard_sessions")}
+            for col_name, col_def in session_extra_columns.items():
+                if col_name not in s_cols:
+                    conn.execute(
+                        text(f"ALTER TABLE nexusguard_sessions ADD COLUMN {if_not_exists}{col_name} {col_def}")
+                    )
+
+        # Preserve only the newest active session per user before creating the single-session unique index
+        if inspector.has_table("nexusguard_sessions"):
+            try:
+                conn.execute(
+                    text(
+                        "UPDATE nexusguard_sessions SET revoked_at = CURRENT_TIMESTAMP, "
+                        "revocation_reason = 'superseded_by_new_login' "
+                        "WHERE revoked_at IS NULL AND id NOT IN ("
+                        "  SELECT id FROM ("
+                        "    SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY created_at DESC) AS rn "
+                        "    FROM nexusguard_sessions WHERE revoked_at IS NULL"
+                        "  ) latest WHERE rn = 1"
+                        ")"
+                    )
+                )
+            except Exception:
+                pass
+
+        # Composite performance & single-session indexes (idempotent for SQLite and Supabase PostgreSQL)
         index_stmts = [
             "CREATE INDEX IF NOT EXISTS ix_security_events_tenant_site_ts ON nexusguard_security_events (tenant_id, site_id, timestamp)",
             "CREATE INDEX IF NOT EXISTS ix_security_events_tenant_status_sev ON nexusguard_security_events (tenant_id, status, severity)",
             "CREATE INDEX IF NOT EXISTS ix_alerts_tenant_created ON nexusguard_alerts (tenant_id, created_at)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_active_user_session ON nexusguard_sessions (user_id) WHERE revoked_at IS NULL",
         ]
         for stmt in index_stmts:
             try:
@@ -512,6 +554,7 @@ def init_metadata_db(target_engine: Optional[Engine] = None):
         from app.auth.models import AuthBase, Tenant
         import app.onboarding.models  # noqa: F401
         import app.devices.models  # noqa: F401
+        import app.incidents.models  # noqa: F401
         from app.schema_intelligence.models import Base as SchemaBase
         from app.deception.models import DecoyDeployment as DeceptionBase
         from app.security_events.models import Base as SecurityBase

@@ -68,3 +68,30 @@ def compute_site_health(
         return "Degraded"
 
     return "Healthy"
+
+
+def compute_connection_status(
+    site: MonitoredSite,
+    now: datetime | None = None,
+) -> str:
+    """
+    Compute pure target telemetry connection status independent of security incident posture:
+      - Initializing: awaiting first authenticated heartbeat
+      - Offline: last authenticated heartbeat exceeded 3x interval
+      - Degraded: heartbeat delayed (> 1.5x interval) or target reported degraded
+      - Online: fresh authenticated heartbeat received within expected window
+    """
+    if site.last_heartbeat_at is None:
+        return "Initializing"
+
+    current_time = now or datetime.now(timezone.utc)
+    interval = max(15, site.heartbeat_interval_seconds or 60)
+    offline_after = interval * 3
+    degraded_after = int(interval * 1.5)
+    age_seconds = max(0.0, (current_time - _as_utc(site.last_heartbeat_at)).total_seconds())
+
+    if age_seconds > offline_after:
+        return "Offline"
+    if site.health_status == "Degraded" or age_seconds > degraded_after:
+        return "Degraded"
+    return "Online"

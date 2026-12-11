@@ -2,11 +2,11 @@
 FastAPI dependencies for authenticated HTTP and WebSocket access and tenant authorization.
 """
 
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 from fastapi import Depends, HTTPException, Request, WebSocket, status
 from sqlalchemy.orm import Session
 
-from app.auth.models import Tenant, User
+from app.auth.models import Tenant, User, UserSession
 from app.auth.security import SESSION_COOKIE_NAME
 from app.auth.service import AuthService, assert_target_access
 from app.compat.database import get_db
@@ -39,14 +39,28 @@ def get_current_user(
         )
 
     service = AuthService(db)
-    validated = service.validate_session(raw_token)
-    if not validated:
+    sess_status, validated = service.validate_session_detailed(raw_token)
+    if sess_status != "ok" or not validated:
+        if sess_status == "superseded":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Your account was signed in on another device. This session is no longer active.",
+                headers={"X-NexusGuard-Session-Status": "superseded"},
+            )
+        if sess_status == "account_disabled":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Your account has been disabled by an administrator.",
+                headers={"X-NexusGuard-Session-Status": "account_disabled"},
+            )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session is invalid or has expired.",
+            headers={"X-NexusGuard-Session-Status": sess_status},
         )
 
     user, session = validated
+    request.state.session_id = session.id
     request.state.session_expires_at = session.expires_at
     request.state.tenant_id = user.tenant_id
     return user
@@ -105,8 +119,11 @@ def require_target_access(
         )
 
 
-def authenticate_websocket(websocket: WebSocket, db: Session) -> Optional[User]:
-    """Authenticate an incoming WebSocket connection using session cookie or Bearer header."""
+def authenticate_websocket_with_session(
+    websocket: WebSocket,
+    db: Session,
+) -> Optional[Tuple[User, "UserSession"]]:
+    """Authenticate an incoming WebSocket connection and return (user, session)."""
     raw_token = websocket.cookies.get(SESSION_COOKIE_NAME)
     if not raw_token:
         auth_header = websocket.headers.get("authorization", "")
@@ -119,6 +136,10 @@ def authenticate_websocket(websocket: WebSocket, db: Session) -> Optional[User]:
         return None
 
     validated = AuthService(db).validate_session(raw_token)
-    if not validated:
-        return None
-    return validated[0]
+    return validated if validated else None
+
+
+def authenticate_websocket(websocket: WebSocket, db: Session) -> Optional[User]:
+    """Authenticate an incoming WebSocket connection using session cookie or Bearer header."""
+    validated = authenticate_websocket_with_session(websocket, db)
+    return validated[0] if validated else None

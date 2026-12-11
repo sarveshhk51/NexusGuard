@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.compat.database import get_db
 from app.core.network_identity import classify_ip_type, resolve_client_ip
 from app.devices.service import DeviceIdentityService
+from app.incidents.service import IncidentService
 from app.onboarding.health import compute_site_health
 from app.onboarding.models import IngestionApiKey, MonitoredSite
 from app.onboarding.service import OnboardingService, ingest_rate_limiter
@@ -438,6 +439,19 @@ async def ingest_website_event(
         db.commit()
         db.refresh(site)
 
+    recorded_inc_payload = None
+    if computed_health == "Under attack" or new_event.severity in ("CRITICAL", "HIGH"):
+        try:
+            inc_svc = IncidentService(db)
+            inc = inc_svc.record_attack_signal(
+                site=site,
+                severity=new_event.severity,
+                summary=new_event.detection_reason or f"{new_event.event_type} on {new_event.request_path or '/'}",
+            )
+            recorded_inc_payload = inc_svc.serialize_incident(inc)
+        except Exception:
+            pass
+
     event_dto = SecurityEventResponse.model_validate(new_event)
     if alert_rec:
         event_dto.alert_id = str(alert_rec.id)
@@ -456,6 +470,12 @@ async def ingest_website_event(
         tenant_id=site.tenant_id,
         site_id=site.id,
     )
+    if recorded_inc_payload is not None:
+        await ws_manager.broadcast_json(
+            {"type": "incident_updated", "incident": recorded_inc_payload},
+            tenant_id=site.tenant_id,
+            site_id=site.id,
+        )
 
     return {
         "status": "ingested",
