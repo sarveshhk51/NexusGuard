@@ -115,7 +115,7 @@ def _nexusguard_backend_url() -> str:
 
 
 def _nexusguard_api_key() -> str:
-    key = os.getenv("NEXUSGUARD_API_KEY", "").strip()
+    key = os.getenv("NEXUSGUARD_API_KEY", "").strip().strip('"').strip("'")
     if _is_placeholder(key) or not key.startswith("ng_live_"):
         return ""
     return key
@@ -326,9 +326,18 @@ async def connect_target(payload: ConnectTargetRequest, response: Response, requ
 
     body = resp.json() if resp.content else {}
     if resp.status_code != 200:
+        att_state = resp.headers.get("x-nexusguard-attachment-state", "")
+        if not att_state:
+            if resp.status_code in (401, 403):
+                att_state = "authentication_required"
+            elif resp.status_code in (404, 405, 422, 501):
+                att_state = "integration_unsupported"
+            else:
+                att_state = "connection_failed"
         raise HTTPException(
             status_code=resp.status_code,
             detail=body.get("detail") or f"Target rejected connection (HTTP {resp.status_code}).",
+            headers={"X-Attachment-State": att_state},
         )
 
     term = body.get("terminal") or {}
@@ -354,6 +363,9 @@ async def connect_target(payload: ConnectTargetRequest, response: Response, requ
     return {
         "connected": True,
         "target_ready": bool(body.get("target_ready")),
+        "target_registered": bool(body.get("target_registered", True)),
+        "attachment_state": body.get("attachment_state") or ("target_verified" if body.get("target_ready") else "integration_unsupported"),
+        "integration_version": body.get("integration_version"),
         "target_url": console_state.active_target_url,
         "target_domain": console_state.active_target_domain,
         "terminal": {
@@ -736,6 +748,19 @@ CONSOLE_HTML = """<!DOCTYPE html>
       margin-bottom: 12px;
     }
     .error-msg.hidden { display: none; }
+    .state-msg {
+      padding: 8px 10px;
+      background: #0d1320;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      color: #cbd5e1;
+      font-size: 0.74rem;
+      margin-bottom: 10px;
+    }
+    .state-msg.hidden { display: none; }
+    .state-msg.ok { border-color: #22c55e; color: #86efac; }
+    .state-msg.warn { border-color: #fbbf24; color: #fde68a; }
+    .state-msg.err { border-color: #f43f5e; color: #fda4af; }
   </style>
 </head>
 <body>
@@ -751,6 +776,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
         autocomplete="off"
         required
       />
+      <div id="connectStateBadge" class="state-msg hidden"></div>
       <div id="connectError" class="error-msg hidden"></div>
       <div style="display:flex; justify-content:flex-end;">
         <button id="connectSubmitBtn" type="submit" class="btn-primary">ATTACH TARGET</button>
@@ -809,12 +835,25 @@ CONSOLE_HTML = """<!DOCTYPE html>
     let supportedIds = new Set();
     let scenarios = [];
 
+    function setAttachmentState(label, tone) {
+      const badge = document.getElementById('connectStateBadge');
+      if (!badge) return;
+      if (!label) {
+        badge.className = 'state-msg hidden';
+        badge.textContent = '';
+        return;
+      }
+      badge.className = `state-msg ${tone || ''}`.trim();
+      badge.textContent = `STATE: ${label}`;
+    }
+
     function openConnectModal(prefillUrl) {
       const modal = document.getElementById('connectModal');
       const input = document.getElementById('targetLinkInput');
       const err = document.getElementById('connectError');
       err.classList.add('hidden');
       err.textContent = '';
+      setAttachmentState(null);
       if (prefillUrl) input.value = prefillUrl;
       modal.classList.remove('hidden');
       setTimeout(() => input.focus(), 30);
@@ -899,6 +938,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
       submitBtn.disabled = true;
       submitBtn.textContent = 'CONNECTING…';
       err.classList.add('hidden');
+      setAttachmentState('Checking target…', 'warn');
 
       try {
         const res = await fetch(`${CONSOLE_BASE}/api/console/connect`, {
@@ -907,12 +947,23 @@ CONSOLE_HTML = """<!DOCTYPE html>
           body: JSON.stringify({ target_url: targetUrl }),
         });
         const data = await res.json().catch(() => ({}));
+        const stateHdr = (res.headers.get('X-Attachment-State') || '').toLowerCase();
+        if (res.status === 401) {
+          setAttachmentState('Authentication required', 'err');
+          throw new Error(data.detail || 'Authentication required (HTTP 401).');
+        }
         if (res.status === 403) {
+          setAttachmentState('Authentication required', 'err');
           setBlockedState(data.detail || 'IP blocked and session revoked.');
           throw new Error(data.detail || 'HTTP 403: IP blocked by target defense.');
         }
+        if (res.status === 404 || res.status === 422 || stateHdr === 'integration_unsupported') {
+          setAttachmentState('Integration unsupported', 'err');
+          throw new Error(data.detail || `Integration unsupported (HTTP ${res.status}).`);
+        }
         if (!res.ok) {
-          throw new Error(data.detail || `Target unreachable (HTTP ${res.status}).`);
+          setAttachmentState('Connection failed', 'err');
+          throw new Error(data.detail || `Connection failed (HTTP ${res.status}).`);
         }
 
         connectedTargetUrl = data.target_url;
@@ -922,6 +973,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
         supportedIds = new Set(data.supported_scenarios || []);
         scenarios = data.scenarios || [];
 
+        setAttachmentState('Target verified · Target successfully registered', 'ok');
         document.getElementById('targetDot').className = 'dot ' + (targetReady ? 'ok' : 'err');
         document.getElementById('targetLabel').textContent = `TARGET: ${data.target_url}`;
         document.getElementById('terminalConnLabel').textContent = (data.terminal && data.terminal.connected) ? 'CONNECTED' : 'ERROR';
@@ -929,7 +981,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
         document.getElementById('sessionLabel').textContent = activeDeviceSessionId || '—';
         document.getElementById('ipLabel').textContent = (data.terminal && data.terminal.source_ip) || '—';
         document.getElementById('readinessNotice').innerHTML =
-          `<span style="color:#4ade80;font-weight:700;">ONLINE:</span> Shell connected. Execute a query to retrieve data.`;
+          `<span style="color:#4ade80;font-weight:700;">TARGET VERIFIED · REGISTERED:</span> Probe session connected. Execute a query to retrieve data.`;
 
         renderMenu();
         document.getElementById('connectModal').classList.add('hidden');
@@ -937,11 +989,14 @@ CONSOLE_HTML = """<!DOCTYPE html>
         // Display NO target data upfront on connect — only show terminal connection status.
         document.getElementById('terminal').textContent = '';
         appendLog([
-          { cls: 'log-ok', text: `[+] Link established: ${data.target_url}` },
-          { cls: 'log-ok', text: `[+] Terminal CONNECTED · session=${activeDeviceSessionId} · ip=${data.terminal?.source_ip}` },
+          { cls: 'log-ok', text: `[+] Target verified & registered: ${data.target_url}` },
+          { cls: 'log-ok', text: `[+] Probe session CONNECTED · session=${activeDeviceSessionId} · ip=${data.terminal?.source_ip}` },
           { cls: '', text: `[*] Awaiting query payload trigger… (0 records fetched yet)` },
         ]);
       } catch (e) {
+        if (!document.getElementById('connectStateBadge')?.classList.contains('err')) {
+          setAttachmentState('Connection failed', 'err');
+        }
         err.textContent = e.message || 'Connection failed.';
         err.classList.remove('hidden');
       } finally {
