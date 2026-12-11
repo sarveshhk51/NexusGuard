@@ -7,9 +7,11 @@ executes allowlisted attack queries on demand, and reflects immediate firewall/s
 termination (HTTP 403) when containment is enforced.
 """
 
+import ipaddress
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode
+import uuid
 
 from dotenv import load_dotenv
 from fastapi import Body, FastAPI, HTTPException, Request, Response
@@ -58,7 +60,6 @@ class ConsoleState:
         self.active_target_url: Optional[str] = None
         self.active_target_domain: Optional[str] = None
         self.active_device_session_id: Optional[str] = None
-        self.active_source_ip: str = "198.51.100.77"
 
 
 console_state = ConsoleState()
@@ -66,15 +67,18 @@ console_state = ConsoleState()
 
 class ConnectTargetRequest(BaseModel):
     target_url: str = Field(..., min_length=3, max_length=512)
+    device_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class ConsoleScenarioRunRequest(BaseModel):
     target_url: Optional[str] = Field(default=None, max_length=512)
     device_session_id: Optional[str] = Field(default=None, max_length=128)
+    device_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class ConsoleNewSessionRequest(BaseModel):
     target_url: Optional[str] = Field(default=None, max_length=512)
+    device_id: Optional[str] = Field(default=None, max_length=128)
 
 
 def _is_production() -> bool:
@@ -139,7 +143,7 @@ def _default_target_domain() -> str:
     return "127.0.0.1"
 
 
-def _ng_headers() -> Dict[str, str]:
+def _ng_headers(request: Optional[Request] = None) -> Dict[str, str]:
     api_key = _nexusguard_api_key()
     if not api_key:
         raise HTTPException(
@@ -149,10 +153,95 @@ def _ng_headers() -> Dict[str, str]:
                 "Set NEXUSGUARD_API_KEY (ng_live_...) in Attack Console environment variables."
             ),
         )
-    return {
+    headers: Dict[str, str] = {
         "Content-Type": "application/json",
         "X-NexusGuard-Key": api_key,
     }
+    if request is not None:
+        observed_ip, _ = _resolve_console_client_ip(request)
+        if observed_ip:
+            headers["X-Forwarded-For"] = observed_ip
+        user_agent = request.headers.get("user-agent")
+        if user_agent:
+            headers["User-Agent"] = user_agent
+        dev_id = _sanitize_device_id(request.headers.get("x-device-id"))
+        if dev_id:
+            headers["X-Device-Id"] = dev_id
+    return headers
+
+
+def _parse_ip_clean(raw: Optional[str]) -> Optional[ipaddress._BaseAddress]:
+    if not raw:
+        return None
+    candidate = raw.strip().strip('"').strip("'")
+    if not candidate or candidate.lower() in ("unknown", "unavailable"):
+        return None
+    if candidate.startswith("[") and "]" in candidate:
+        candidate = candidate[1:candidate.index("]")]
+    elif candidate.count(":") == 1 and "." in candidate:
+        candidate = candidate.split(":", 1)[0]
+    if "%" in candidate:
+        candidate = candidate.split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(candidate)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+            return ip_obj.ipv4_mapped
+        return ip_obj
+    except ValueError:
+        return None
+
+
+def _classify_ip(ip_obj: Optional[ipaddress._BaseAddress]) -> str:
+    if ip_obj is None:
+        return "unknown"
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return "private"
+    return "public"
+
+
+def _resolve_console_client_ip(request: Request) -> Tuple[Optional[str], str]:
+    peer_raw = request.client.host if (request.client and request.client.host) else None
+    peer_ip = _parse_ip_clean(peer_raw)
+    trusted_proxy = (
+        peer_raw == "testclient"
+        or os.getenv("VERCEL", "").strip().lower() in ("1", "true", "yes")
+        or os.getenv("RENDER", "").strip().lower() in ("1", "true", "yes")
+        or (peer_ip is not None and (peer_ip.is_private or peer_ip.is_loopback))
+    )
+    if trusted_proxy:
+        for hdr in ("cf-connecting-ip", "true-client-ip", "x-vercel-forwarded-for", "x-real-ip"):
+            parsed = _parse_ip_clean(request.headers.get(hdr))
+            if parsed is not None:
+                return str(parsed), _classify_ip(parsed)
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            parts = [_parse_ip_clean(p) for p in xff.split(",")]
+            valid = [p for p in parts if p is not None]
+            if valid:
+                for p in reversed(valid):
+                    if _classify_ip(p) == "public":
+                        return str(p), "public"
+                return str(valid[0]), _classify_ip(valid[0])
+    if peer_ip is not None:
+        return str(peer_ip), _classify_ip(peer_ip)
+    return None, "unknown"
+
+
+def _sanitize_device_id(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    val = raw.strip()
+    try:
+        return str(uuid.UUID(val))
+    except ValueError:
+        return None
 
 
 def _backend_unavailable_error(backend_url: str, exc: Exception) -> HTTPException:
@@ -326,6 +415,8 @@ async def get_target_status(request: Request):
     backend_url = _nexusguard_backend_url()
     has_key = bool(_nexusguard_api_key())
     active_sess = console_state.active_device_session_id or request.cookies.get("ng_lab_session")
+    observed_ip, ip_type = _resolve_console_client_ip(request)
+    device_id = _sanitize_device_id(request.headers.get("x-device-id"))
     registered_targets = await _fetch_registered_targets(backend_url) if (has_key and backend_url) else []
     ready_target = next((t for t in registered_targets if t.get("integration_ready")), None)
     target_url = (
@@ -347,7 +438,9 @@ async def get_target_status(request: Request):
         "target_url": console_state.active_target_url or target_url,
         "target_domain": domain,
         "device_session_id": active_sess,
-        "source_ip": console_state.active_source_ip,
+        "device_id": device_id,
+        "source_ip": observed_ip,
+        "ip_type": ip_type,
         "registered_targets": registered_targets,
         "scenarios": FIXED_SCENARIO_CATALOG,
         "supported_scenarios": list(ALLOWED_SCENARIO_IDS) if console_state.active_target_url else [],
@@ -361,18 +454,37 @@ async def connect_target(payload: ConnectTargetRequest, response: Response, requ
     backend_url = _nexusguard_backend_url()
     if not backend_url:
         raise HTTPException(status_code=503, detail="Target transport endpoint is not configured.")
-    headers = _ng_headers()
+    headers = _ng_headers(request)
+    observed_ip, ip_type = _resolve_console_client_ip(request)
+    device_id = _sanitize_device_id(payload.device_id or request.headers.get("x-device-id"))
+
+    connect_body: Dict[str, Any] = {"target_url": payload.target_url.strip()}
+    if observed_ip:
+        connect_body["source_ip"] = observed_ip
 
     try:
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
             resp = await client.post(
                 f"{backend_url}/api/lab/connect",
                 headers=headers,
-                json={
-                    "target_url": payload.target_url.strip(),
-                    "source_ip": console_state.active_source_ip,
-                },
+                json=connect_body,
             )
+            if resp.status_code == 200 and device_id:
+                try:
+                    await client.post(
+                        f"{backend_url}/api/ingest/devices/register",
+                        headers=headers,
+                        json={
+                            "site_domain": resp.json().get("target_domain") or _default_target_domain(),
+                            "device_id": device_id,
+                            "device_name": "Console Browser Session",
+                            "client_ip": observed_ip,
+                            "user_agent": request.headers.get("user-agent"),
+                            "registration_source": "browser_installation",
+                        },
+                    )
+                except Exception:
+                    pass
     except Exception as exc:
         raise _backend_unavailable_error(backend_url, exc)
 
@@ -412,6 +524,7 @@ async def connect_target(payload: ConnectTargetRequest, response: Response, requ
             path="/",
         )
 
+    resolved_ip = term.get("source_ip") or observed_ip
     return {
         "connected": True,
         "target_ready": bool(body.get("target_ready")),
@@ -420,10 +533,12 @@ async def connect_target(payload: ConnectTargetRequest, response: Response, requ
         "integration_version": body.get("integration_version"),
         "target_url": console_state.active_target_url,
         "target_domain": console_state.active_target_domain,
+        "device_id": device_id,
+        "ip_type": ip_type,
         "terminal": {
             "connected": bool(term.get("connected")),
             "device_session_id": sess_id,
-            "source_ip": term.get("source_ip") or console_state.active_source_ip,
+            "source_ip": resolved_ip,
         },
         "scenarios": FIXED_SCENARIO_CATALOG,
         "supported_scenarios": body.get("supported_scenarios") or list(ALLOWED_SCENARIO_IDS),
@@ -439,23 +554,31 @@ async def request_new_session(
     backend_url = _nexusguard_backend_url()
     if not backend_url:
         raise HTTPException(status_code=503, detail="Target transport endpoint is not configured.")
-    headers = _ng_headers()
+    headers = _ng_headers(request)
+    observed_ip, ip_type = _resolve_console_client_ip(request)
+    device_id = _sanitize_device_id(
+        (payload.device_id if payload and payload.device_id else None)
+        or request.headers.get("x-device-id")
+    )
     target_url = (
         (payload.target_url if payload and payload.target_url else None)
         or console_state.active_target_url
         or _default_target_url()
     )
 
+    session_body: Dict[str, Any] = {
+        "target_url": target_url,
+        "label": "external-attacker",
+    }
+    if observed_ip:
+        session_body["source_ip"] = observed_ip
+
     try:
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
             resp = await client.post(
                 f"{backend_url}/api/lab/sessions/new",
                 headers=headers,
-                json={
-                    "target_url": target_url,
-                    "source_ip": console_state.active_source_ip,
-                    "label": "external-attacker",
-                },
+                json=session_body,
             )
     except Exception as exc:
         raise _backend_unavailable_error(backend_url, exc)
@@ -489,7 +612,9 @@ async def request_new_session(
     return {
         "connected": True,
         "device_session_id": console_state.active_device_session_id,
-        "source_ip": body.get("source_ip") or console_state.active_source_ip,
+        "device_id": device_id,
+        "source_ip": body.get("source_ip") or observed_ip,
+        "ip_type": ip_type,
     }
 
 
@@ -506,7 +631,12 @@ async def run_query_payload(
     backend_url = _nexusguard_backend_url()
     if not backend_url:
         raise HTTPException(status_code=503, detail="Target transport endpoint is not configured.")
-    headers = _ng_headers()
+    headers = _ng_headers(request)
+    observed_ip, ip_type = _resolve_console_client_ip(request)
+    device_id = _sanitize_device_id(
+        (payload.device_id if payload and payload.device_id else None)
+        or request.headers.get("x-device-id")
+    )
 
     target_url = (
         (payload.target_url if payload and payload.target_url else None)
@@ -523,20 +653,23 @@ async def run_query_payload(
         created = await request_new_session(
             request,
             response,
-            ConsoleNewSessionRequest(target_url=target_url),
+            ConsoleNewSessionRequest(target_url=target_url, device_id=device_id),
         )
         active_sess = created.get("device_session_id")
+
+    exec_body: Dict[str, Any] = {
+        "target_url": target_url,
+        "device_session_id": active_sess,
+    }
+    if observed_ip:
+        exec_body["source_ip"] = observed_ip
 
     try:
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
             resp = await client.post(
                 f"{backend_url}/api/lab/scenarios/{scenario_id}/execute",
                 headers=headers,
-                json={
-                    "target_url": target_url,
-                    "device_session_id": active_sess,
-                    "source_ip": console_state.active_source_ip,
-                },
+                json=exec_body,
             )
     except Exception as exc:
         raise _backend_unavailable_error(backend_url, exc)
@@ -557,7 +690,9 @@ async def run_query_payload(
         "scenario": body.get("scenario"),
         "target_url": body.get("target_url") or target_url,
         "device_session_id": body.get("device_session_id") or active_sess,
-        "source_ip": body.get("source_ip") or console_state.active_source_ip,
+        "device_id": device_id,
+        "source_ip": body.get("source_ip") or observed_ip,
+        "ip_type": ip_type,
         "data": _strip_internal_markers(raw_resp),
     }
 
@@ -896,7 +1031,8 @@ CONSOLE_HTML = """<!DOCTYPE html>
         <div>
           SHELL: <span id="terminalConnLabel" style="color:#fbbf24;">OFFLINE</span>
           &nbsp;|&nbsp; SESSION: <span id="sessionLabel" style="color:#d1fae5;">—</span>
-          &nbsp;|&nbsp; SRC_IP: <span id="ipLabel" style="color:#d1fae5;">—</span>
+          &nbsp;|&nbsp; CLIENT_IP: <span id="ipLabel" style="color:#d1fae5;">IP unavailable</span>
+          &nbsp;|&nbsp; DEVICE_UUID: <span id="deviceUuidLabel" style="color:#93c5fd;">—</span>
         </div>
         <div class="term-actions">
           <button type="button" class="btn-sm" onclick="newSession()">Rotate Session</button>
@@ -916,10 +1052,48 @@ CONSOLE_HTML = """<!DOCTYPE html>
 
     let connectedTargetUrl = null;
     let activeDeviceSessionId = null;
+    let browserDeviceId = null;
     let targetReady = false;
     let isBlocked = false;
     let supportedIds = new Set();
     let scenarios = [];
+
+    function ensureBrowserDeviceId() {
+      const storageKey = 'blackshell_device_id';
+      try {
+        const existing = window.localStorage.getItem(storageKey);
+        if (existing && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(existing)) {
+          browserDeviceId = existing;
+          return existing;
+        }
+      } catch (_) {}
+      let generated = '';
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        generated = window.crypto.randomUUID();
+      } else if (window.crypto && window.crypto.getRandomValues) {
+        const b = new Uint8Array(16);
+        window.crypto.getRandomValues(b);
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        const h = Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+        generated = `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+      }
+      if (generated) {
+        try { window.localStorage.setItem(storageKey, generated); } catch (_) {}
+      }
+      browserDeviceId = generated || null;
+      return browserDeviceId;
+    }
+
+    function updateObservedIpLabel(ip, ipType) {
+      const el = document.getElementById('ipLabel');
+      if (!el) return;
+      if (!ip) {
+        el.textContent = 'IP unavailable';
+      } else {
+        el.textContent = ipType && ipType !== 'unknown' ? `${ip} (${ipType})` : ip;
+      }
+    }
 
     function setAttachmentState(label, tone) {
       const badge = document.getElementById('connectStateBadge');
@@ -1027,10 +1201,14 @@ CONSOLE_HTML = """<!DOCTYPE html>
       setAttachmentState('Checking target…', 'warn');
 
       try {
+        const devId = ensureBrowserDeviceId();
         const res = await fetch(`${CONSOLE_BASE}/api/console/connect`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ target_url: targetUrl }),
+          headers: {
+            'Content-Type': 'application/json',
+            ...(devId ? { 'X-Device-Id': devId } : {}),
+          },
+          body: JSON.stringify({ target_url: targetUrl, device_id: devId }),
         });
         const data = await res.json().catch(() => ({}));
         const stateHdr = (res.headers.get('X-Attachment-State') || '').toLowerCase();
@@ -1065,7 +1243,8 @@ CONSOLE_HTML = """<!DOCTYPE html>
         document.getElementById('terminalConnLabel').textContent = (data.terminal && data.terminal.connected) ? 'CONNECTED' : 'ERROR';
         document.getElementById('terminalConnLabel').style.color = (data.terminal && data.terminal.connected) ? '#22c55e' : '#f43f5e';
         document.getElementById('sessionLabel').textContent = activeDeviceSessionId || '—';
-        document.getElementById('ipLabel').textContent = (data.terminal && data.terminal.source_ip) || '—';
+        updateObservedIpLabel(data.terminal && data.terminal.source_ip, data.ip_type);
+        document.getElementById('deviceUuidLabel').textContent = browserDeviceId || '—';
         document.getElementById('readinessNotice').innerHTML =
           `<span style="color:#4ade80;font-weight:700;">TARGET VERIFIED · REGISTERED:</span> Probe session connected. Execute a query to retrieve data.`;
 
@@ -1076,7 +1255,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
         document.getElementById('terminal').textContent = '';
         appendLog([
           { cls: 'log-ok', text: `[+] Target verified & registered: ${data.target_url}` },
-          { cls: 'log-ok', text: `[+] Probe session CONNECTED · session=${activeDeviceSessionId} · ip=${data.terminal?.source_ip}` },
+          { cls: 'log-ok', text: `[+] Probe session CONNECTED · session=${activeDeviceSessionId} · ip=${(data.terminal && data.terminal.source_ip) || 'IP unavailable'} · device=${browserDeviceId || 'unavailable'}` },
           { cls: '', text: `[*] Awaiting query payload trigger… (0 records fetched yet)` },
         ]);
       } catch (e) {
@@ -1103,10 +1282,14 @@ CONSOLE_HTML = """<!DOCTYPE html>
         openConnectModal();
         return;
       }
+      const devId = ensureBrowserDeviceId();
       const res = await fetch(`${CONSOLE_BASE}/api/console/session/new`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target_url: connectedTargetUrl }),
+        headers: {
+          'Content-Type': 'application/json',
+          ...(devId ? { 'X-Device-Id': devId } : {}),
+        },
+        body: JSON.stringify({ target_url: connectedTargetUrl, device_id: devId }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.status === 403) {
@@ -1132,12 +1315,17 @@ CONSOLE_HTML = """<!DOCTYPE html>
       const sc = scenarios.find(s => s.id === id);
       appendLog([{ cls: 'log-cmd', text: `root@blackshell:~# ${sc ? sc.command_preview : id}` }]);
 
+      const devId = ensureBrowserDeviceId();
       const res = await fetch(`${CONSOLE_BASE}/api/console/scenarios/${encodeURIComponent(id)}/run`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(devId ? { 'X-Device-Id': devId } : {}),
+        },
         body: JSON.stringify({
           target_url: connectedTargetUrl,
           device_session_id: activeDeviceSessionId,
+          device_id: devId,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -1154,6 +1342,9 @@ CONSOLE_HTML = """<!DOCTYPE html>
 
       activeDeviceSessionId = data.device_session_id || activeDeviceSessionId;
       document.getElementById('sessionLabel').textContent = activeDeviceSessionId || '—';
+      if (data.source_ip || data.ip_type) {
+        updateObservedIpLabel(data.source_ip, data.ip_type);
+      }
 
       if (data.blocked) {
         const reason = data.data?.detail || 'IP blocked and session revoked.';
@@ -1210,8 +1401,13 @@ CONSOLE_HTML = """<!DOCTYPE html>
     }
 
     async function bootConsoleOnRefresh() {
-      const res = await fetch(`${CONSOLE_BASE}/api/console/target-status`);
+      const devId = ensureBrowserDeviceId();
+      document.getElementById('deviceUuidLabel').textContent = devId || '—';
+      const res = await fetch(`${CONSOLE_BASE}/api/console/target-status`, {
+        headers: devId ? { 'X-Device-Id': devId } : {},
+      });
       const data = await res.json().catch(() => ({}));
+      updateObservedIpLabel(data.source_ip, data.ip_type);
       scenarios = data.scenarios || [];
       renderRegisteredTargets(data.registered_targets || []);
       renderMenu();
