@@ -7,14 +7,14 @@ Standalone FastAPI employee directory & compensation portal (`api/index.py` → 
 ## Vercel Deployment Settings
 
 - **Branch**: `employee-portal`
-- **Root Directory**: `employee-portal` (or `.` when deploying standalone from the `employee-portal` branch with root pointing at `employee-portal`)
-- **Framework Preset**: `FastAPI` / `Other` (uses `vercel.json` → `/api/index.py`)
+- **Root Directory**: `employee-portal` (required in Vercel Project Settings so `employee-portal/vercel.json` and `api/index.py` are used instead of the monorepo root)
+- **Framework Preset**: `Other` / `FastAPI` (uses `vercel.json` rewrite `/api/index?__ng_path=/$1` → `api/index.py` → `app:app`)
 - **Environment Variables**:
 
 | Name | Example Value |
 |---|---|
 | `ENVIRONMENT` | `production` |
-| `NEXUSGUARD_INGEST_URL` | `https://your-nexusguard-backend.onrender.com` |
+| `NEXUSGUARD_INGEST_URL` | `https://nexusguard-1.onrender.com` |
 | `NEXUSGUARD_API_KEY` | `<target-site-api-key>` |
 | `NEXUSGUARD_SITE_DOMAIN` | `your-employee-portal.vercel.app` |
 | `NEXUSGUARD_VERIFICATION_TOKEN` *(optional)* | Token shown in NexusGuard Onboarding Step 1 (served at `/.well-known/nexusguard-verification.txt`) |

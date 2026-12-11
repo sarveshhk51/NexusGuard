@@ -399,3 +399,48 @@ def test_decoy_probe_paths_and_auth_anomaly_middleware_nonblocking(tmp_path, mon
     assert all(e["severity"] == "CRITICAL" and e["status_code"] == 404 for e in decoy_events)
     assert len(auth_events) == 2
     assert all(e["severity"] == "MEDIUM" and e["status_code"] == 401 for e in auth_events)
+
+
+def test_vercel_api_index_rewrite_restores_portal_root_and_api_paths(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+
+    v_spec = importlib.util.spec_from_file_location("emp_vercel_index", PORTAL_DIR / "api" / "index.py")
+    assert v_spec and v_spec.loader
+    v_mod = importlib.util.module_from_spec(v_spec)
+    v_spec.loader.exec_module(v_mod)
+    vercel_app = v_mod.app
+
+    ep_mod = sys.modules["employee_portal_server"]
+    monkeypatch.setattr(ep_mod, "REAL_DB_PATH", tmp_path / "v_real.db")
+    monkeypatch.setattr(ep_mod, "DECOY_DB_PATH", tmp_path / "v_decoy.db")
+    monkeypatch.setattr(ep_mod, "AUTH_STATE_DB_PATH", tmp_path / "v_state.db")
+    monkeypatch.setenv("NEXUSGUARD_VERIFICATION_TOKEN", "verify-tok-123")
+
+    assert vercel_app.title == "Northstar Employee & Compensation Portal"
+
+    with TestClient(vercel_app) as client:
+        home_res = client.get("/api/index?__ng_path=/")
+        assert home_res.status_code == 200
+        assert "Northstar People Portal" in home_res.text
+
+        health_res = client.get("/api/index?__ng_path=/health")
+        assert health_res.status_code == 200
+        assert health_res.json()["service"] == "Northstar Employee Portal"
+
+        verify_res = client.get("/api/index?__ng_path=/.well-known/nexusguard-verification.txt")
+        assert verify_res.status_code == 200
+        assert "nexusguard-verify=verify-tok-123" in verify_res.text
+
+        login_res = client.post(
+            "/api/index?__ng_path=/api/portal/login",
+            json={"email": "alex.chen@northstar-demo.invalid", "password": "DemoEmpPass!2026"},
+        )
+        assert login_res.status_code == 200
+
+        emp_res = client.get("/api/index?__ng_path=/api/portal/employees")
+        assert emp_res.status_code == 200
+        assert len(emp_res.json()["items"]) > 0
+
+        # Nonexistent routes must still return genuine 404
+        assert client.get("/api/index?__ng_path=/nonexistent-route").status_code == 404

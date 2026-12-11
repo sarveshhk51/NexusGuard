@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import os
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qsl, urlencode
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -282,7 +283,7 @@ async def nexusguard_security_middleware(request: Request, call_next):
 
 
 class _PrefixNormalizerMiddleware:
-    """Allow this service to run at '/' or under a mounted Vercel path prefix (e.g. '/demo')."""
+    """Restore original request paths after Vercel '/api/index' rewrites and strip mount prefixes."""
 
     def __init__(self, asgi_app, prefixes=("/demo", "/employee-portal")):
         self.asgi_app = asgi_app
@@ -291,11 +292,30 @@ class _PrefixNormalizerMiddleware:
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") == "http":
-            path = scope.get("path", "")
+            path = scope.get("path", "") or "/"
+            raw_qs = (scope.get("query_string") or b"").decode("latin-1")
+            if path in ("/api/index", "/api/index/") and "__ng_path=" in raw_qs:
+                pairs = parse_qsl(raw_qs, keep_blank_values=True)
+                restored_path = None
+                filtered_pairs = []
+                for k, v in pairs:
+                    if k == "__ng_path" and restored_path is None:
+                        restored_path = "/" + v.lstrip("/")
+                    else:
+                        filtered_pairs.append((k, v))
+                if restored_path:
+                    scope = dict(scope)
+                    path = restored_path
+                    scope["path"] = path
+                    scope["raw_path"] = path.encode("latin-1")
+                    scope["query_string"] = urlencode(filtered_pairs, doseq=True).encode("latin-1")
+
             for prefix in self.prefixes:
                 if path == prefix or path.startswith(f"{prefix}/"):
                     scope = dict(scope)
-                    scope["path"] = path[len(prefix):] or "/"
+                    stripped = path[len(prefix):] or "/"
+                    scope["path"] = stripped
+                    scope["raw_path"] = stripped.encode("latin-1")
                     scope["root_path"] = prefix
                     break
         await self.asgi_app(scope, receive, send)
@@ -347,6 +367,7 @@ class ResetAttackDataRequest(BaseModel):
 
 
 def _require_portal_session(request: Request) -> Dict[str, Any]:
+    _ensure_databases_initialized()
     token = request.cookies.get("portal_session")
     ip = _client_ip(request)
     valid, reason, sess = validate_session_or_device(
