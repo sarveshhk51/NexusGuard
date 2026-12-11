@@ -183,6 +183,14 @@ export async function apiFetch(endpoint: string, init: ApiFetchOptions = {}): Pr
   if (fallbackToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${fallbackToken}`);
   }
+  if (typeof window !== 'undefined' && !headers.has('X-Device-Id')) {
+    try {
+      const devId = window.localStorage.getItem('nexusguard_device_id');
+      if (devId) headers.set('X-Device-Id', devId);
+    } catch {
+      // ignore storage read error
+    }
+  }
 
   const shouldDedupe = (deduplicate ?? isSafeRead) && !fetchInit.signal;
   const dedupeKey = shouldDedupe ? `${method}:${url}:${fallbackToken ? fallbackToken.slice(0, 12) : 'cookie'}` : '';

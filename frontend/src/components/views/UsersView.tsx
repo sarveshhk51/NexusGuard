@@ -3,6 +3,11 @@ import { Users, ShieldCheck, KeyRound, UserPlus, Loader2 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { MonitoredSite } from '../../types/soc';
 import { apiFetch } from '../../utils/apiConfig';
+import {
+  ClientIdentityInfo,
+  ensureBrowserDeviceId,
+  fetchClientIdentity,
+} from '../../utils/deviceIdentity';
 
 interface UsersViewProps {
   sites?: MonitoredSite[];
@@ -29,6 +34,16 @@ export const UsersView: React.FC<UsersViewProps> = ({ sites = [] }) => {
   const [role, setRole] = useState<'admin' | 'analyst' | 'viewer'>('analyst');
   const [creating, setCreating] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [clientIdentity, setClientIdentity] = useState<ClientIdentityInfo | null>(null);
+  const browserUuid = ensureBrowserDeviceId();
+
+  useEffect(() => {
+    let active = true;
+    fetchClientIdentity().then((info) => {
+      if (active && info) setClientIdentity(info);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
 
   const loadWorkspaceUsers = useCallback(async () => {
     if (!isAdmin) return;
@@ -114,6 +129,20 @@ export const UsersView: React.FC<UsersViewProps> = ({ sites = [] }) => {
             <div className="flex justify-between gap-2">
               <dt className="text-slate-400">Role tier:</dt>
               <dd className="font-mono text-blue-300 uppercase">{user?.role || '—'}</dd>
+            </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-slate-400">Observed Client IP:</dt>
+              <dd className="font-mono text-slate-200">
+                {clientIdentity?.observed_ip
+                  ? `${clientIdentity.observed_ip} (${clientIdentity.ip_type})`
+                  : 'IP unavailable'}
+              </dd>
+            </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-slate-400">Browser Installation UUID:</dt>
+              <dd className="font-mono text-slate-300 truncate max-w-[230px]" title={browserUuid || undefined}>
+                {browserUuid || 'Unavailable'}
+              </dd>
             </div>
           </dl>
         </div>
