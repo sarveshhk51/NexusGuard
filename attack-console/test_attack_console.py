@@ -315,6 +315,9 @@ def test_attack_console_forwards_attachment_states_on_401_and_422(monkeypatch):
             async def __aexit__(self, *args):
                 return False
 
+            async def get(self, *args, **kwargs):
+                return _FakeBackendResp(200, "ok", "target_verified")
+
             async def post(self, *args, **kwargs):
                 return resp_obj
 
@@ -338,3 +341,41 @@ def test_attack_console_forwards_attachment_states_on_401_and_422(monkeypatch):
         r422 = client.post("/api/console/connect", json={"target_url": "https://nexus-guard-emp.vercel.app"})
         assert r422.status_code == 422
         assert r422.headers.get("X-Attachment-State") == "integration_unsupported"
+
+        class _TargetsResp:
+            status_code = 200
+            content = b"{}"
+            headers = {}
+
+            def json(self):
+                return {
+                    "tenant_id": 1,
+                    "targets": [
+                        {
+                            "id": 3,
+                            "name": "Employee Portal",
+                            "url": "https://nexus-guard-emp.vercel.app",
+                            "domain": "nexus-guard-emp.vercel.app",
+                            "verified_for_lab": True,
+                            "integration_ready": True,
+                            "health_status": "Healthy",
+                        }
+                    ],
+                }
+
+        class _TargetsClient:
+            def __init__(self, *args, **kwargs): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+            async def get(self, url, *args, **kwargs):
+                assert url.endswith("/api/lab/targets")
+                return _TargetsResp()
+
+        monkeypatch.setattr(console_mod.httpx, "AsyncClient", _TargetsClient)
+        t_res = client.get("/api/console/targets")
+        assert t_res.status_code == 200
+        assert t_res.json()["targets"][0]["domain"] == "nexus-guard-emp.vercel.app"
+
+        st_res = client.get("/api/console/target-status")
+        assert st_res.status_code == 200
+        assert len(st_res.json()["registered_targets"]) == 1

@@ -280,13 +280,64 @@ def console_health():
     }
 
 
+async def _fetch_registered_targets(backend_url: str) -> List[Dict[str, Any]]:
+    api_key = _nexusguard_api_key()
+    if not backend_url or not api_key:
+        return []
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+            resp = await client.get(
+                f"{backend_url}/api/lab/targets",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-NexusGuard-Key": api_key,
+                },
+            )
+        if resp.status_code != 200:
+            return []
+        body = resp.json() if resp.content else {}
+        return body.get("targets") or []
+    except Exception:
+        return []
+
+
+@app.get("/api/console/targets")
+async def get_registered_targets():
+    backend_url = _nexusguard_backend_url()
+    if not backend_url:
+        raise HTTPException(status_code=503, detail="Target transport endpoint is not configured.")
+    headers = _ng_headers()
+    try:
+        async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as client:
+            resp = await client.get(f"{backend_url}/api/lab/targets", headers=headers)
+    except Exception as exc:
+        raise _backend_unavailable_error(backend_url, exc)
+    body = resp.json() if resp.content else {}
+    if resp.status_code != 200:
+        raise HTTPException(
+            status_code=resp.status_code,
+            detail=body.get("detail") or f"Could not retrieve registered targets (HTTP {resp.status_code}).",
+        )
+    return {"targets": body.get("targets") or []}
+
+
 @app.get("/api/console/target-status")
 async def get_target_status(request: Request):
     backend_url = _nexusguard_backend_url()
     has_key = bool(_nexusguard_api_key())
     active_sess = console_state.active_device_session_id or request.cookies.get("ng_lab_session")
-    target_url = console_state.active_target_url or _default_target_url()
-    domain = console_state.active_target_domain or _default_target_domain()
+    registered_targets = await _fetch_registered_targets(backend_url) if (has_key and backend_url) else []
+    ready_target = next((t for t in registered_targets if t.get("integration_ready")), None)
+    target_url = (
+        console_state.active_target_url
+        or (ready_target.get("url") if ready_target else None)
+        or _default_target_url()
+    )
+    domain = (
+        console_state.active_target_domain
+        or (ready_target.get("domain") if ready_target else None)
+        or _default_target_domain()
+    )
 
     return {
         "requires_target_prompt": True,
@@ -297,6 +348,7 @@ async def get_target_status(request: Request):
         "target_domain": domain,
         "device_session_id": active_sess,
         "source_ip": console_state.active_source_ip,
+        "registered_targets": registered_targets,
         "scenarios": FIXED_SCENARIO_CATALOG,
         "supported_scenarios": list(ALLOWED_SCENARIO_IDS) if console_state.active_target_url else [],
         "reason": None if (has_key and backend_url) else "Target transport not configured.",
@@ -761,13 +813,47 @@ CONSOLE_HTML = """<!DOCTYPE html>
     .state-msg.ok { border-color: #22c55e; color: #86efac; }
     .state-msg.warn { border-color: #fbbf24; color: #fde68a; }
     .state-msg.err { border-color: #f43f5e; color: #fda4af; }
+    .target-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 12px;
+      max-height: 170px;
+      overflow-y: auto;
+    }
+    .target-card {
+      width: 100%;
+      text-align: left;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid #263145;
+      background: #0d1320;
+      color: #e2e8f0;
+      font-family: inherit;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .target-card:hover { border-color: #ef4444; background: #131c2e; }
+    .target-card-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 0.75rem; }
+    .target-pill-sm {
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 0.64rem;
+      border: 1px solid #334155;
+    }
+    .pill-ok { border-color: #22c55e; color: #86efac; }
+    .pill-warn { border-color: #fbbf24; color: #fde68a; }
+    .pill-err { border-color: #f43f5e; color: #fda4af; }
   </style>
 </head>
 <body>
   <div id="connectModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="connectModalTitle">
     <form class="modal-card" onsubmit="submitTargetConnect(event)">
       <h2 id="connectModalTitle">&gt; SET TARGET WEBSITE LINK</h2>
-      <p>Enter the authorized target host URL to attach an authenticated probe session.</p>
+      <p>Select a registered workspace target or enter an authorized target host URL.</p>
+      <div id="registeredTargetsBox" class="target-list hidden"></div>
       <input
         id="targetLinkInput"
         class="input-field"
@@ -1085,10 +1171,49 @@ CONSOLE_HTML = """<!DOCTYPE html>
       ]);
     }
 
+    function renderRegisteredTargets(targets) {
+      const box = document.getElementById('registeredTargetsBox');
+      if (!box) return;
+      box.innerHTML = '';
+      if (!Array.isArray(targets) || !targets.length) {
+        box.classList.add('hidden');
+        return;
+      }
+      box.classList.remove('hidden');
+      for (const t of targets) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'target-card';
+        const verifiedBadge = t.verified_for_lab
+          ? '<span class="target-pill-sm pill-ok">VERIFIED</span>'
+          : '<span class="target-pill-sm pill-warn">UNVERIFIED</span>';
+        const intBadge = t.integration_ready
+          ? '<span class="target-pill-sm pill-ok">READY</span>'
+          : '<span class="target-pill-sm pill-err">NOT READY</span>';
+        btn.innerHTML = `
+          <div class="target-card-row">
+            <strong>${esc(t.name || t.domain)}</strong>
+            <span style="display:flex;gap:4px;">${verifiedBadge}${intBadge}</span>
+          </div>
+          <div class="target-card-row" style="color:#94a3b8;">
+            <span>${esc(t.url)}</span>
+            <span>${esc(t.health_status || 'Not connected')}</span>
+          </div>
+          ${!t.integration_ready && t.status_reason ? `<div style="font-size:0.68rem;color:#fda4af;">${esc(t.status_reason)}</div>` : ''}
+        `;
+        btn.onclick = () => {
+          document.getElementById('targetLinkInput').value = t.url || '';
+          connectTarget(t.url);
+        };
+        box.appendChild(btn);
+      }
+    }
+
     async function bootConsoleOnRefresh() {
       const res = await fetch(`${CONSOLE_BASE}/api/console/target-status`);
       const data = await res.json().catch(() => ({}));
       scenarios = data.scenarios || [];
+      renderRegisteredTargets(data.registered_targets || []);
       renderMenu();
       // Prompt for target URL on every page load/refresh.
       openConnectModal(data.suggested_target_url || '');
