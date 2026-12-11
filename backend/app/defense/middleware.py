@@ -9,7 +9,7 @@ from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from app.compat.database import DatabaseConfigError, init_metadata_db, SessionLocal
-from app.defense.service import DefenseService
+from app.defense.service import get_cached_active_blocked_ips
 
 logger = logging.getLogger("nexusguard.defense.middleware")
 
@@ -33,7 +33,7 @@ WHITELIST_PATHS = {
 class IPContainmentMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
-        if any(path.startswith(w) for w in WHITELIST_PATHS):
+        if request.method == "OPTIONS" or any(path.startswith(w) for w in WHITELIST_PATHS):
             return await call_next(request)
 
         forwarded_for = request.headers.get("x-forwarded-for")
@@ -44,12 +44,10 @@ class IPContainmentMiddleware(BaseHTTPMiddleware):
         else:
             client_ip = "127.0.0.1"
 
-        db = None
         try:
             init_metadata_db()
-            db = SessionLocal()
-            defense = DefenseService(db)
-            if defense.is_ip_blocked(client_ip):
+            blocked_ips = get_cached_active_blocked_ips(SessionLocal)
+            if client_ip in blocked_ips:
                 return JSONResponse(
                     status_code=403,
                     content={
@@ -71,8 +69,5 @@ class IPContainmentMiddleware(BaseHTTPMiddleware):
                 status_code=503,
                 content={"detail": "Database service temporarily unavailable."},
             )
-        finally:
-            if db is not None:
-                db.close()
 
         return await call_next(request)

@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_user, require_roles, require_target_access
-from app.auth.models import User
+from app.auth.models import TenantTarget, User
 from app.compat.database import get_db
 from app.defense.models import BlockedIP
 from app.defense.service import DefenseService
@@ -43,7 +43,7 @@ class SimulateAttackRequest(BaseModel):
     )
     attacker_ip: str = Field(default="198.51.100.42", json_schema_extra={"example": "198.51.100.42"})
     attacker_user: str = Field(default="sqli_infiltrator", json_schema_extra={"example": "sqli_infiltrator"})
-    target_id: int = Field(default=1, json_schema_extra={"example": 1})
+    target_id: Optional[int] = Field(default=None, json_schema_extra={"example": 1})
     custom_query: Optional[str] = Field(
         None,
         json_schema_extra={"example": "SELECT username, password_hash FROM nexusguard_decoy.admin_credentials WHERE '1'='1'"},
@@ -349,6 +349,38 @@ def unblock_all_ips(
     return {"status": "unblocked_all", "count": count}
 
 
+def _resolve_tenant_target_id(db: Session, tenant_id: int) -> int:
+    """Resolve the active tenant's target_id when omitted, preventing cross-tenant target=1 collisions."""
+    existing = (
+        db.query(TenantTarget)
+        .filter(TenantTarget.tenant_id == tenant_id)
+        .order_by(TenantTarget.target_id.asc())
+        .first()
+    )
+    if existing:
+        return existing.target_id
+    from app.onboarding.models import MonitoredSite
+    site = (
+        db.query(MonitoredSite)
+        .filter(MonitoredSite.tenant_id == tenant_id)
+        .order_by(MonitoredSite.id.asc())
+        .first()
+    )
+    if site:
+        owner = db.query(TenantTarget).filter(TenantTarget.target_id == site.id).first()
+        if not owner:
+            db.add(TenantTarget(target_id=site.id, tenant_id=tenant_id, name=site.name))
+            db.commit()
+            return site.id
+        if owner.tenant_id == tenant_id:
+            return site.id
+    new_target = TenantTarget(tenant_id=tenant_id, name=f"tenant-{tenant_id}-simulation")
+    db.add(new_target)
+    db.commit()
+    db.refresh(new_target)
+    return new_target.target_id
+
+
 @router.post(
     "/simulate-attack",
     summary="Live Demonstration: Execute End-to-End Attack Simulation",
@@ -358,7 +390,10 @@ async def simulate_attack(
     current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
-    require_target_access(req.target_id, db, current_user, claim_if_unowned=True)
+    effective_target_id = (
+        req.target_id if req.target_id is not None else _resolve_tenant_target_id(db, current_user.tenant_id)
+    )
+    require_target_access(effective_target_id, db, current_user, claim_if_unowned=True)
 
     if req.custom_query:
         query = req.custom_query
@@ -376,7 +411,7 @@ async def simulate_attack(
         query = "SELECT username, password_hash FROM nexusguard_decoy.admin_credentials WHERE '1'='1' --"
 
     raw_event = RawEvent(
-        target_id=req.target_id,
+        target_id=effective_target_id,
         engine="mysql",
         database_name="production_crm",
         username=req.attacker_user,

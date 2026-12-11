@@ -5,15 +5,64 @@ Handles automated IP containment, outbound webhook notifications, and tenant-sco
 
 import os
 import logging
+import threading
+import time
 from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 import httpx
 from sqlalchemy.orm import Session
+from app.compat.database_adapter import _is_production
 from app.defense.models import BlockedIP
 
 logger = logging.getLogger("nexusguard.defense")
 
 SECURITY_WEBHOOK_URL = os.getenv("SECURITY_WEBHOOK_URL", "")
+
+_block_cache_lock = threading.Lock()
+_block_cache_ips: Optional[frozenset[str]] = None
+_block_cache_expires_at: float = 0.0
+
+
+def _blocklist_cache_ttl() -> float:
+    raw = os.getenv("BLOCKLIST_CACHE_TTL_SECONDS", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return 5.0 if _is_production() else 0.0
+
+
+def invalidate_blocked_ip_cache() -> None:
+    """Clear the short-lived active blocklist cache immediately after block/unblock changes."""
+    global _block_cache_ips, _block_cache_expires_at
+    with _block_cache_lock:
+        _block_cache_ips = None
+        _block_cache_expires_at = 0.0
+
+
+def get_cached_active_blocked_ips(db_factory) -> frozenset[str]:
+    """Return active blocked IPs using a short-lived cache in production to avoid per-request DB overhead."""
+    global _block_cache_ips, _block_cache_expires_at
+    ttl = _blocklist_cache_ttl()
+    now = time.monotonic()
+    if ttl > 0:
+        with _block_cache_lock:
+            if _block_cache_ips is not None and now < _block_cache_expires_at:
+                return _block_cache_ips
+
+    db = db_factory()
+    try:
+        rows = db.query(BlockedIP.ip_address).filter(BlockedIP.is_active == True).all()
+        active_set = frozenset(r[0] for r in rows if r and r[0])
+    finally:
+        db.close()
+
+    if ttl > 0:
+        with _block_cache_lock:
+            _block_cache_ips = active_set
+            _block_cache_expires_at = time.monotonic() + ttl
+    return active_set
 
 
 class DefenseService:
@@ -71,6 +120,7 @@ class DefenseService:
             existing.unblocked_at = None
             self.db.commit()
             self.db.refresh(existing)
+            invalidate_blocked_ip_cache()
             logger.warning(f"Reactivated block for IP: {ip_address} (tenant={tenant_id}, {reason})")
             return existing
 
@@ -93,6 +143,7 @@ class DefenseService:
         self.db.add(new_block)
         self.db.commit()
         self.db.refresh(new_block)
+        invalidate_blocked_ip_cache()
         logger.warning(f"Actively blocked attacker IP: {ip_address} (tenant={tenant_id}, {reason})")
         return new_block
 
@@ -113,6 +164,7 @@ class DefenseService:
         record.is_active = False
         record.unblocked_at = datetime.now(timezone.utc)
         self.db.commit()
+        invalidate_blocked_ip_cache()
         logger.info(f"Unblocked IP: {ip_address} (tenant={tenant_id})")
         return True
 
@@ -132,6 +184,7 @@ class DefenseService:
             r.is_active = False
             r.unblocked_at = now
         self.db.commit()
+        invalidate_blocked_ip_cache()
         logger.info(f"Unblocked all ({count}) IPs for tenant={tenant_id}")
         return count
 
