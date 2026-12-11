@@ -278,3 +278,63 @@ def test_placeholder_api_key_rejected_cleanly(monkeypatch):
         res = client.post("/api/console/connect", json={"target_url": "https://nexus-guard-emp.vercel.app"})
         assert res.status_code == 503
         assert "placeholder" in res.json()["detail"].lower()
+
+        html = client.get("/").text
+        for state_text in (
+            "Checking target",
+            "Authentication required",
+            "Integration unsupported",
+            "Connection failed",
+            "Target verified",
+        ):
+            assert state_text in html
+
+
+def test_attack_console_forwards_attachment_states_on_401_and_422(monkeypatch):
+    monkeypatch.setenv("NEXUSGUARD_API_KEY", "ng_live_valid_console_key_1234")
+    monkeypatch.setenv("NEXUSGUARD_BACKEND_URL", "http://127.0.0.1:49998")
+
+    class _FakeBackendResp:
+        def __init__(self, status_code, detail, state_hdr):
+            self.status_code = status_code
+            self._detail = detail
+            self.content = b"{}"
+            self.headers = {"x-nexusguard-attachment-state": state_hdr}
+
+        def json(self):
+            return {"detail": self._detail}
+
+    def _mock_client(resp_obj):
+        class _C:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, *args, **kwargs):
+                return resp_obj
+
+        return _C
+
+    with TestClient(console_mod.app) as client:
+        monkeypatch.setattr(
+            console_mod.httpx,
+            "AsyncClient",
+            _mock_client(_FakeBackendResp(401, "Target capability 401", "authentication_required")),
+        )
+        r401 = client.post("/api/console/connect", json={"target_url": "https://nexus-guard-emp.vercel.app"})
+        assert r401.status_code == 401
+        assert r401.headers.get("X-Attachment-State") == "authentication_required"
+
+        monkeypatch.setattr(
+            console_mod.httpx,
+            "AsyncClient",
+            _mock_client(_FakeBackendResp(422, "Unsupported target", "integration_unsupported")),
+        )
+        r422 = client.post("/api/console/connect", json={"target_url": "https://nexus-guard-emp.vercel.app"})
+        assert r422.status_code == 422
+        assert r422.headers.get("X-Attachment-State") == "integration_unsupported"
