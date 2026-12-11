@@ -486,6 +486,18 @@ def _ensure_schema_migrations(eng: Engine) -> None:
                         text(f"ALTER TABLE nexusguard_blocked_ips ADD COLUMN {if_not_exists}{col_name} {col_def}")
                     )
 
+        # Composite performance indexes (safe idempotent creation for SQLite and Supabase PostgreSQL)
+        index_stmts = [
+            "CREATE INDEX IF NOT EXISTS ix_security_events_tenant_site_ts ON nexusguard_security_events (tenant_id, site_id, timestamp)",
+            "CREATE INDEX IF NOT EXISTS ix_security_events_tenant_status_sev ON nexusguard_security_events (tenant_id, status, severity)",
+            "CREATE INDEX IF NOT EXISTS ix_alerts_tenant_created ON nexusguard_alerts (tenant_id, created_at)",
+        ]
+        for stmt in index_stmts:
+            try:
+                conn.execute(text(stmt))
+            except Exception:
+                pass
+
 
 def init_metadata_db(target_engine: Optional[Engine] = None):
     """Initializes all metadata database tables and ensures safe migrations without seeding demo telemetry."""

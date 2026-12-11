@@ -126,6 +126,8 @@ class SecurityEvent(Base):
     __table_args__ = (
         Index("ix_security_events_target_status", "target_id", "status"),
         Index("ix_security_events_severity_status", "severity", "status"),
+        Index("ix_security_events_tenant_site_ts", "tenant_id", "site_id", "timestamp"),
+        Index("ix_security_events_tenant_status_sev", "tenant_id", "status", "severity"),
     )
 
     def to_dict(self) -> dict:
@@ -175,6 +177,14 @@ class Alert(Base):
 
     # Relationship back to SecurityEvent
     security_event = relationship("SecurityEvent", back_populates="alerts")
+
+    @property
+    def event(self):
+        return self.security_event
+
+    __table_args__ = (
+        Index("ix_alerts_tenant_created", "tenant_id", "created_at"),
+    )
 
     def to_dict(self) -> dict:
         return {
