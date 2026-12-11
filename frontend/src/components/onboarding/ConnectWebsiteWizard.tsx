@@ -16,11 +16,12 @@ import {
   Sparkles,
   Network,
   FlaskConical,
+  ShieldCheck,
   ShieldAlert,
   X
 } from 'lucide-react';
 import { MonitoredSite } from '../../types/soc';
-import { apiFetch } from '../../utils/apiConfig';
+import { API_BASE_URL, apiFetch } from '../../utils/apiConfig';
 
 interface ConnectWebsiteWizardProps {
   sites: MonitoredSite[];
@@ -39,9 +40,11 @@ export const ConnectWebsiteWizard: React.FC<ConnectWebsiteWizardProps> = ({
   onOpenDatabaseSchema
 }) => {
   const [siteName, setSiteName] = useState('');
+  const [siteDescription, setSiteDescription] = useState('');
   const [siteUrl, setSiteUrl] = useState('');
   const [runtime, setRuntime] = useState('nodejs-express');
   const [showAddForm, setShowAddForm] = useState(false);
+  const [copiedVerifyToken, setCopiedVerifyToken] = useState(false);
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -100,6 +103,7 @@ export const ConnectWebsiteWizard: React.FC<ConnectWebsiteWizardProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: siteName.trim(),
+          description: siteDescription.trim() || null,
           url: siteUrl.trim(),
           runtime,
           verification_method: 'well_known',
@@ -127,6 +131,7 @@ export const ConnectWebsiteWizard: React.FC<ConnectWebsiteWizardProps> = ({
       }
 
       setSiteName('');
+      setSiteDescription('');
       setSiteUrl('');
       setShowAddForm(false);
     } catch (err: any) {
@@ -388,10 +393,54 @@ export const ConnectWebsiteWizard: React.FC<ConnectWebsiteWizardProps> = ({
     }
   };
 
+  const handleVerifyDomain = async () => {
+    if (!selectedSite) return;
+    setError(null);
+    setStatusMessage(null);
+    setBusyAction('verify-domain');
+    try {
+      const res = await apiFetch(`/api/sites/${selectedSite.id}/verify-domain`, {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Domain ownership verification failed.');
+      }
+      if (data.site) onSiteUpdated(data.site);
+      setStatusMessage(data.message || `Domain ${selectedSite.domain} ownership verified.`);
+    } catch (err: any) {
+      setError(err?.message || 'Domain ownership verification failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRegenerateVerificationToken = async () => {
+    if (!selectedSite) return;
+    setError(null);
+    setStatusMessage(null);
+    setBusyAction('regen-verify-token');
+    try {
+      const res = await apiFetch(`/api/sites/${selectedSite.id}/verification-token`, {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Could not regenerate verification token.');
+      }
+      if (data.site) onSiteUpdated(data.site);
+      setStatusMessage('Generated a fresh 24-hour domain verification token.');
+    } catch (err: any) {
+      setError(err?.message || 'Could not regenerate verification token.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleDownloadKeyEnv = () => {
     if (!revealedKey || !selectedSite) return;
     const ingestBase =
-      typeof window !== 'undefined' ? window.location.origin : 'https://your-nexusguard-host';
+      API_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : 'https://your-nexusguard-host');
     const content = [
       '# NexusGuard Server Environment Configuration',
       '# Store this securely in your server host environment variables. Never commit to git or expose to browsers.',
@@ -411,7 +460,7 @@ export const ConnectWebsiteWizard: React.FC<ConnectWebsiteWizardProps> = ({
 
   const getServerSnippet = (site: MonitoredSite) => {
     const ingestUrl =
-      typeof window !== 'undefined' ? window.location.origin : 'https://nexusguard.example.com';
+      API_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : 'https://nexusguard.example.com');
 
     if (site.runtime === 'python-fastapi') {
       return `# 1. Set environment variables on your server host (never in frontend/browser code):
@@ -493,7 +542,7 @@ ng.startHeartbeat(); // Sends authenticated heartbeat & security events via NEXU
 
   const getAiAgentPrompt = (site: MonitoredSite, codeBlock: string) => {
     const ingestUrl =
-      typeof window !== 'undefined' ? window.location.origin : 'https://nexusguard.example.com';
+      API_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : 'https://nexusguard.example.com');
 
     const runtimeGuidance =
       site.runtime === 'python-fastapi'
@@ -612,6 +661,21 @@ ${codeBlock}
             </select>
           </div>
 
+          <div className="md:col-span-3 space-y-1.5">
+            <label htmlFor="site-description" className="block text-xs font-medium text-slate-200">
+              Target description (optional)
+            </label>
+            <input
+              id="site-description"
+              type="text"
+              maxLength={512}
+              value={siteDescription}
+              onChange={(e) => setSiteDescription(e.target.value)}
+              placeholder="Employee Portal on Vercel with decoy database telemetry"
+              className="w-full rounded-lg bg-soc-canvas border border-soc-border-strong px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500"
+            />
+          </div>
+
           <div className="md:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-2">
             <span className="text-xs text-slate-400">
               API keys are stored hashed and never exposed in browser-side code.
@@ -666,6 +730,9 @@ ${codeBlock}
           <p className="text-xs text-slate-300">
             Runtime: {selectedSite.runtime_label} · Health: {selectedSite.health_status}
           </p>
+          {selectedSite.description && (
+            <p className="text-xs text-slate-400">{selectedSite.description}</p>
+          )}
         </div>
 
         <button
@@ -691,6 +758,108 @@ ${codeBlock}
           <span>{statusMessage}</span>
         </div>
       )}
+
+      {/* Onboarding Progress Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+        {[
+          { label: '1. Target Registered', done: true },
+          { label: '2. Domain Verified', done: Boolean(selectedSite.domain_verified) },
+          { label: '3. Key Provisioned', done: Boolean(selectedSite.active_key) },
+          { label: '4. Telemetry Live', done: isSiteConnected },
+        ].map((step) => (
+          <div
+            key={step.label}
+            className={`px-3 py-2 rounded-lg border flex items-center gap-2 ${
+              step.done
+                ? 'bg-emerald-950/40 border-emerald-700/60 text-emerald-200'
+                : 'bg-soc-canvas/60 border-soc-border text-slate-400'
+            }`}
+          >
+            <CheckCircle2
+              className={`w-3.5 h-3.5 shrink-0 ${step.done ? 'text-emerald-400' : 'text-slate-600'}`}
+              aria-hidden="true"
+            />
+            <span className="truncate font-medium">{step.label}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* 0. Domain Ownership Verification */}
+      <div className="rounded-lg bg-soc-canvas/70 border border-soc-border p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className={`w-4 h-4 ${selectedSite.domain_verified ? 'text-emerald-400' : 'text-amber-400'}`} aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-slate-100">
+              Domain ownership verification
+            </h3>
+          </div>
+          <span
+            className={`text-xs font-mono px-2 py-0.5 rounded border ${
+              selectedSite.domain_verified
+                ? 'bg-emerald-950/70 border-emerald-800/70 text-emerald-200'
+                : 'bg-amber-950/70 border-amber-700/70 text-amber-200'
+            }`}
+          >
+            {selectedSite.domain_verified ? 'VERIFIED' : 'PENDING VERIFICATION'}
+          </span>
+        </div>
+
+        {selectedSite.domain_verified ? (
+          <p className="text-xs text-slate-300">
+            Ownership for <span className="font-mono text-slate-100">{selectedSite.domain}</span> is verified
+            {selectedSite.domain_verified_at ? ` (${new Date(selectedSite.domain_verified_at).toLocaleString()})` : ''}.
+          </p>
+        ) : (
+          <div className="space-y-3 text-xs text-slate-300">
+            <p>
+              Set <code className="px-1 py-0.5 rounded bg-soc-sidebar text-slate-100">NEXUSGUARD_VERIFICATION_TOKEN</code> on your target host so{' '}
+              <code className="px-1 py-0.5 rounded bg-soc-sidebar text-slate-100 break-all">{selectedSite.verification_record}</code> serves the challenge below, then click <strong>Verify Domain</strong>.
+            </p>
+            {selectedSite.verification_token && (
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="flex-1 min-w-0 p-2 rounded bg-soc-sidebar border border-soc-border font-mono text-xs text-slate-100 break-all">
+                  NEXUSGUARD_VERIFICATION_TOKEN={selectedSite.verification_token}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(selectedSite.verification_token || '');
+                    setCopiedVerifyToken(true);
+                    setTimeout(() => setCopiedVerifyToken(false), 2000);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-soc-surface hover:bg-soc-elevated border border-soc-border-strong text-xs font-medium text-slate-100 cursor-pointer"
+                >
+                  {copiedVerifyToken ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedVerifyToken ? 'Copied token' : 'Copy token'}</span>
+                </button>
+              </div>
+            )}
+            {selectedSite.last_verification_error && (
+              <p className="text-red-300">{selectedSite.last_verification_error}</p>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleVerifyDomain}
+                disabled={busyAction === 'verify-domain'}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer disabled:opacity-60"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{busyAction === 'verify-domain' ? 'Verifying...' : 'Verify Domain'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleRegenerateVerificationToken}
+                disabled={busyAction === 'regen-verify-token'}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-soc-elevated hover:bg-slate-700 text-slate-200 border border-soc-border-strong text-xs font-medium cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{busyAction === 'regen-verify-token' ? 'Regenerating...' : 'New token'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* 1. API Key Issuance & Management */}
       <div className="rounded-lg bg-soc-canvas/70 border border-soc-border p-4 space-y-3">
