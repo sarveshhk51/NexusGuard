@@ -85,6 +85,20 @@ def _is_production() -> bool:
     )
 
 
+def _is_placeholder(val: str) -> bool:
+    trimmed = (val or "").strip()
+    if not trimmed:
+        return True
+    lower = trimmed.lower()
+    return (
+        trimmed.startswith("<")
+        or ">" in trimmed
+        or "replace_with" in lower
+        or "your-" in lower
+        or "your_" in lower
+    )
+
+
 def _nexusguard_backend_url() -> str:
     for env_name in (
         "NEXUSGUARD_BACKEND_URL",
@@ -93,7 +107,7 @@ def _nexusguard_backend_url() -> str:
         "NEXUSGUARD_INGEST_URL",
     ):
         configured = os.getenv(env_name, "").strip().rstrip("/")
-        if configured:
+        if configured and not _is_placeholder(configured):
             return configured
     if _is_production():
         return "https://nexusguard-1.onrender.com"
@@ -102,26 +116,26 @@ def _nexusguard_backend_url() -> str:
 
 def _nexusguard_api_key() -> str:
     key = os.getenv("NEXUSGUARD_API_KEY", "").strip()
-    if key == "ng_live_replace_with_your_saved_key":
+    if _is_placeholder(key) or not key.startswith("ng_live_"):
         return ""
     return key
 
 
 def _default_target_url() -> str:
     configured = os.getenv("TARGET_PORTAL_URL", "").strip().rstrip("/")
-    if configured:
+    if configured and not _is_placeholder(configured):
         return configured
     if _is_production():
-        return ""
+        return "https://nexus-guard-emp.vercel.app"
     return "http://127.0.0.1:4000"
 
 
 def _default_target_domain() -> str:
     configured = os.getenv("TARGET_SITE_DOMAIN", "").strip()
-    if configured:
+    if configured and not _is_placeholder(configured):
         return configured
     if _is_production():
-        return ""
+        return "nexus-guard-emp.vercel.app"
     return "127.0.0.1"
 
 
@@ -130,7 +144,10 @@ def _ng_headers() -> Dict[str, str]:
     if not api_key:
         raise HTTPException(
             status_code=503,
-            detail="Console server transport key is not configured.",
+            detail=(
+                "Console server transport key is not configured or contains a placeholder. "
+                "Set NEXUSGUARD_API_KEY (ng_live_...) in Attack Console environment variables."
+            ),
         )
     return {
         "Content-Type": "application/json",
@@ -725,12 +742,12 @@ CONSOLE_HTML = """<!DOCTYPE html>
   <div id="connectModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="connectModalTitle">
     <form class="modal-card" onsubmit="submitTargetConnect(event)">
       <h2 id="connectModalTitle">&gt; SET TARGET WEBSITE LINK</h2>
-      <p>Enter the target host URL to open a remote shell session.</p>
+      <p>Enter the authorized target host URL to attach an authenticated probe session.</p>
       <input
         id="targetLinkInput"
         class="input-field"
         type="text"
-        placeholder="https://your-employee-portal.vercel.app"
+        placeholder="https://nexus-guard-emp.vercel.app"
         autocomplete="off"
         required
       />
