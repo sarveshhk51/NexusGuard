@@ -498,3 +498,68 @@ def test_cors_and_ws_scoped_origin_regex_rejects_broad_wildcards(monkeypatch):
     ws_bad = SimpleNamespace(headers={"origin": "https://evil-site.vercel.app"}, app=fake_app)
     assert _is_valid_ws_origin(ws_ok) is True
     assert _is_valid_ws_origin(ws_bad) is False
+
+
+def test_bearer_fallback_login_logout_and_bootstrap_admin(db_session, monkeypatch):
+    from app.auth import provision as provision_mod
+    from app.auth.models import User
+
+    # Placeholder origins are filtered out cleanly
+    monkeypatch.setenv(
+        "CORS_ORIGINS",
+        "https://your-main-portal.vercel.app, https://real-app.vercel.app",
+    )
+    origins = resolve_allowed_origins()
+    assert "https://your-main-portal.vercel.app" not in origins
+    assert "https://real-app.vercel.app" in origins
+
+    # bootstrap_admin_from_env provisions missing configured admin even if another user exists
+    AuthService(db_session).provision_user(
+        email="other@nexusguard.local",
+        password="OtherPassword!2026",
+        full_name="Other User",
+        tenant_slug="other-tenant",
+        tenant_name="Other Tenant",
+        role="analyst",
+    )
+
+    class _NoCloseProxy:
+        def __init__(self, s):
+            self._s = s
+        def __getattr__(self, name):
+            return getattr(self._s, name)
+        def close(self):
+            pass
+
+    monkeypatch.setattr(provision_mod, "MetadataSessionLocal", lambda: _NoCloseProxy(db_session))
+    monkeypatch.setenv("NEXUSGUARD_BOOTSTRAP_ADMIN_EMAIL", "boot-admin@nexusguard.local")
+    monkeypatch.setenv("NEXUSGUARD_BOOTSTRAP_ADMIN_PASSWORD", "BootAdmin!2026")
+    provision_mod.bootstrap_admin_from_env()
+    created = db_session.query(User).filter(User.email == "boot-admin@nexusguard.local").first()
+    assert created is not None and created.role == "admin"
+
+    # Login returns access_token and supports Bearer protected route + logout revocation
+    app.dependency_overrides[get_db] = lambda: (yield db_session)
+    try:
+        with TestClient(app) as client:
+            login_res = client.post(
+                "/api/auth/login",
+                json={"email": "boot-admin@nexusguard.local", "password": "BootAdmin!2026"},
+            )
+            assert login_res.status_code == 200
+            token = login_res.json().get("access_token")
+            assert token
+
+            client.cookies.clear()
+            me_res = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+            assert me_res.status_code == 200
+            assert me_res.json()["user"]["email"] == "boot-admin@nexusguard.local"
+
+            sites_res = client.get("/api/sites", headers={"Authorization": f"Bearer {token}"})
+            assert sites_res.status_code == 200
+
+            logout_res = client.post("/api/auth/logout", headers={"Authorization": f"Bearer {token}"})
+            assert logout_res.status_code == 200
+            assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+    finally:
+        app.dependency_overrides.clear()
