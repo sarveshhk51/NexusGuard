@@ -54,7 +54,16 @@ class EmployeePortalNexusGuardClient:
 
     @property
     def ingest_url(self) -> str:
-        return os.getenv("NEXUSGUARD_INGEST_URL", "").strip().rstrip("/")
+        for env_name in ("NEXUSGUARD_INGEST_URL", "NEXUSGUARD_API_BASE_URL", "NEXUSGUARD_BASE_URL"):
+            val = os.getenv(env_name, "").strip().rstrip("/")
+            if val:
+                return val
+        is_prod = (
+            os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+            or os.getenv("RENDER", "").strip().lower() in ("1", "true", "yes")
+            or os.getenv("VERCEL", "").strip().lower() in ("1", "true", "yes")
+        )
+        return "https://nexusguard-1.onrender.com" if is_prod else ""
 
     @property
     def site_domain(self) -> str:
