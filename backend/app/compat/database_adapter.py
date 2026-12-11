@@ -4,6 +4,7 @@ Provides unified database connection and session management across all subsystem
 Does NOT seed demo telemetry on normal startup.
 """
 
+import importlib.util
 import os
 import threading
 from urllib.parse import urlparse
@@ -11,19 +12,29 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 
+
+def _normalize_db_url(raw_url: str) -> str:
+    url = (raw_url or "").strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        has_psycopg2 = importlib.util.find_spec("psycopg2") is not None
+        has_psycopg3 = importlib.util.find_spec("psycopg") is not None
+        if not has_psycopg2 and has_psycopg3:
+            url = "postgresql+psycopg://" + url[len("postgresql://"):]
+    return url
+
+
 _DEFAULT_SQLITE_URL = (
     "sqlite:////tmp/nexusguard_metadata.db"
     if os.getenv("VERCEL")
     else "sqlite:///nexusguard_metadata.db"
 )
-_raw_db_url = (
+METADATA_DB_URL = _normalize_db_url(
     os.getenv("METADATA_DATABASE_URL")
     or os.getenv("DATABASE_URL")
     or _DEFAULT_SQLITE_URL
-).strip()
-if _raw_db_url.startswith("postgres://"):
-    _raw_db_url = "postgresql://" + _raw_db_url[len("postgres://"):]
-METADATA_DB_URL = _raw_db_url
+)
 
 
 def _build_engine_kwargs(url: str) -> dict:
@@ -86,9 +97,7 @@ class DatabaseAdapterCompat:
     """Compatibility shim providing target database engines."""
 
     def __init__(self, connection_url: str):
-        normalized = (connection_url or "").strip()
-        if normalized.startswith("postgres://"):
-            normalized = "postgresql://" + normalized[len("postgres://"):]
+        normalized = _normalize_db_url(connection_url)
         self.connection_url = normalized
         self._engine: Engine = create_engine(normalized, **_build_engine_kwargs(normalized))
         if "sqlite" in normalized.lower():
