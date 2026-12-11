@@ -228,3 +228,77 @@ def test_vercel_service_binding_resolution(monkeypatch):
         url="http://127.0.0.1:4000",
     )
     assert resolve_site_target_base_url(prod_site) == "http://127.0.0.1:4000"
+
+
+def test_lab_connect_differentiates_capability_401_422_and_timeout(client, monkeypatch):
+    _, key, domain = _setup_site(client, url="http://127.0.0.1:4000")
+
+    class _FakeResp:
+        def __init__(self, status_code, body=None, headers=None):
+            self.status_code = status_code
+            self._body = body
+            self.headers = headers or {"content-type": "application/json"}
+            self.content = b"{}" if body is not None else b""
+
+        def json(self):
+            if self._body is None:
+                raise ValueError("not json")
+            return self._body
+
+    def _mock_client(cap_resp=None, cap_exc=None):
+        class _C:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, *args, **kwargs):
+                if "/health" in url:
+                    return _FakeResp(200, {"status": "ok"})
+                if cap_exc:
+                    raise cap_exc
+                return cap_resp
+
+        return _C
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        _mock_client(
+            cap_resp=_FakeResp(
+                401,
+                {"detail": "Not configured"},
+                headers={"content-type": "application/json", "x-nexusguard-auth-code": "INTEGRATION_NOT_CONFIGURED"},
+            )
+        ),
+    )
+    r401 = client.post(
+        "/api/lab/connect",
+        headers={"X-NexusGuard-Key": key},
+        json={"target_url": f"http://{domain}:4000"},
+    )
+    assert r401.status_code == 401
+    assert r401.headers.get("X-NexusGuard-Attachment-State") == "authentication_required"
+    assert "NEXUSGUARD_API_KEY" in r401.json()["detail"]
+
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_client(cap_resp=_FakeResp(404, {"detail": "Not found"})))
+    r422 = client.post(
+        "/api/lab/connect",
+        headers={"X-NexusGuard-Key": key},
+        json={"target_url": f"http://{domain}:4000"},
+    )
+    assert r422.status_code == 422
+    assert r422.headers.get("X-NexusGuard-Attachment-State") == "integration_unsupported"
+
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_client(cap_exc=httpx.ReadTimeout("timed out")))
+    r504 = client.post(
+        "/api/lab/connect",
+        headers={"X-NexusGuard-Key": key},
+        json={"target_url": f"http://{domain}:4000"},
+    )
+    assert r504.status_code == 504
+    assert r504.headers.get("X-NexusGuard-Attachment-State") == "connection_failed"
