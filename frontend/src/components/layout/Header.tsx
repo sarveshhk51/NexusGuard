@@ -18,6 +18,7 @@ interface HeaderProps {
   wsStatus?: WsConnectionStatus;
   isStale?: boolean;
   apiOnline?: boolean;
+  sitesLoading?: boolean;
   selectedSite?: MonitoredSite | null;
   lastUpdatedAt?: string | null;
   onOpenMobileMenu?: () => void;
@@ -29,6 +30,7 @@ export const Header: React.FC<HeaderProps> = ({
   wsStatus = 'RECONNECTING',
   isStale = false,
   apiOnline = false,
+  sitesLoading = false,
   selectedSite = null,
   lastUpdatedAt = null,
   onOpenMobileMenu
@@ -97,14 +99,17 @@ export const Header: React.FC<HeaderProps> = ({
     }
   };
 
-  const hbEval = evaluateHeartbeatState(selectedSite);
+  const hbEval = evaluateHeartbeatState(selectedSite, { isLoading: sitesLoading, apiOnline });
   const siteHealth = hbEval.effectiveHealth;
   const isWsLive = wsStatus === 'CONNECTED';
-  const effectiveStale = isStale || !isWsLive || hbEval.isStaleHeartbeat || siteHealth === 'Offline' || siteHealth === 'Degraded';
+  const effectiveStale = isStale || !isWsLive || hbEval.isStaleHeartbeat || hbEval.connectionStatus === 'Offline' || hbEval.connectionStatus === 'Degraded';
 
   const getStatusIndicator = () => {
+    if (sitesLoading) {
+      return { dot: 'bg-blue-400', text: 'Initializing telemetry...' };
+    }
     if (!apiOnline) {
-      return { dot: 'bg-red-400', text: 'API offline' };
+      return { dot: 'bg-amber-400', text: 'API unreachable · Unknown' };
     }
     if (siteHealth === 'Under attack' || siteHealth === 'Incident confirmed') {
       return {
@@ -123,22 +128,22 @@ export const Header: React.FC<HeaderProps> = ({
             : 'WS disconnected (stale)',
       };
     }
-    if (siteHealth === 'Offline' || hbEval.isExpired) {
+    if (hbEval.connectionStatus === 'Offline' || hbEval.isExpired) {
       return {
         dot: 'bg-amber-400',
         text: `Offline · ${hbEval.ageLabel}`,
       };
     }
-    if (siteHealth === 'Degraded' || hbEval.isStaleHeartbeat || isStale) {
+    if (hbEval.connectionStatus === 'Degraded' || hbEval.isStaleHeartbeat || isStale) {
       return {
         dot: 'bg-amber-400',
-        text: `${siteHealth} · ${hbEval.ageLabel} (stale)`,
+        text: `${hbEval.connectionStatus} · ${hbEval.ageLabel}`,
       };
     }
-    if (siteHealth === 'Healthy') {
+    if (hbEval.connectionStatus === 'Online') {
       return { dot: 'bg-emerald-400', text: 'Online · Healthy' };
     }
-    return { dot: 'bg-slate-400', text: 'Waiting for site' };
+    return { dot: 'bg-blue-400', text: hbEval.connectionStatus };
   };
 
   const indicator = getStatusIndicator();

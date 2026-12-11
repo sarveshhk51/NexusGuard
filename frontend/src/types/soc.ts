@@ -12,11 +12,65 @@ export type EventType =
 
 export type SiteHealthStatus =
   | 'Not connected'
+  | 'Initializing'
   | 'Healthy'
   | 'Degraded'
   | 'Offline'
   | 'Under attack'
   | 'Incident confirmed';
+
+export type TargetConnectionStatus =
+  | 'Initializing'
+  | 'Online'
+  | 'Degraded'
+  | 'Offline'
+  | 'Unknown';
+
+export type IncidentStatus =
+  | 'No Incident'
+  | 'Attack Detected'
+  | 'Investigation'
+  | 'Confirmed'
+  | 'Contained'
+  | 'Controlled'
+  | 'Safe'
+  | 'Resolved';
+
+export interface IncidentButtonControls {
+  show_confirm_incident: boolean;
+  enable_confirm_incident: boolean;
+  show_check_integration: boolean;
+  enable_check_integration: boolean;
+  hide_on_dashboard: boolean;
+}
+
+export interface IncidentHistoryEntry {
+  id: number;
+  incident_id: string;
+  from_status: string | null;
+  to_status: string;
+  action: string;
+  actor_user_id: number | null;
+  actor_email: string | null;
+  note: string | null;
+  created_at: string | null;
+}
+
+export interface ActiveIncidentSummary {
+  id: string | null;
+  site_id?: number;
+  status: IncidentStatus;
+  severity: string | null;
+  summary: string | null;
+  detected_at: string | null;
+  confirmed_at: string | null;
+  confirmed_by_email: string | null;
+  resolved_at: string | null;
+  resolved_by_email: string | null;
+  allowed_transitions: IncidentStatus[];
+  controls: IncidentButtonControls;
+  history?: IncidentHistoryEntry[] | null;
+}
 
 export type OnboardingState =
   | 'not_configured'
@@ -51,9 +105,11 @@ export interface MonitoredSite {
   last_verification_error: string | null;
   onboarding_state: OnboardingState;
   health_status: SiteHealthStatus;
+  connection_status?: TargetConnectionStatus;
   deployment_confirmed: boolean;
   incident_confirmed: boolean;
   incident_note: string | null;
+  active_incident?: ActiveIncidentSummary | null;
   last_heartbeat_at: string | null;
   last_event_at: string | null;
   last_error: string | null;

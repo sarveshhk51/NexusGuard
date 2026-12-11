@@ -23,6 +23,8 @@ interface SidebarProps {
   onSelectTab: (tab: NavigationTab) => void;
   unresolvedAlertCount?: number;
   selectedSite?: MonitoredSite | null;
+  sitesLoading?: boolean;
+  apiOnline?: boolean;
   isMobileOpen?: boolean;
   onCloseMobile?: () => void;
   userName?: string;
@@ -48,6 +50,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectTab,
   unresolvedAlertCount = 0,
   selectedSite = null,
+  sitesLoading = false,
+  apiOnline = true,
   isMobileOpen = false,
   onCloseMobile,
   userName = 'SOC Analyst',
@@ -111,12 +115,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   const siteHealth = selectedSite?.health_status || 'Not connected';
+  const connStatus = selectedSite?.connection_status || (selectedSite ? 'Initializing' : 'Unknown');
+  const displayStatus = sitesLoading
+    ? 'Initializing'
+    : !apiOnline
+    ? 'Unknown'
+    : siteHealth === 'Under attack' || siteHealth === 'Incident confirmed'
+    ? siteHealth
+    : connStatus;
   const badgeTone =
-    siteHealth === 'Healthy'
+    displayStatus === 'Online'
       ? 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70'
-      : siteHealth === 'Under attack' || siteHealth === 'Incident confirmed'
+      : displayStatus === 'Under attack' || displayStatus === 'Incident confirmed'
       ? 'bg-red-950/80 text-red-200 border-red-800/70'
-      : siteHealth === 'Degraded' || siteHealth === 'Offline'
+      : displayStatus === 'Degraded' || displayStatus === 'Offline'
       ? 'bg-amber-950/70 text-amber-200 border-amber-800/70'
       : 'bg-soc-elevated text-slate-300 border-soc-border-strong';
 
@@ -162,9 +174,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="flex items-center gap-2 min-w-0">
           <Radio
             className={`w-3.5 h-3.5 shrink-0 ${
-              siteHealth === 'Healthy'
+              displayStatus === 'Online'
                 ? 'text-emerald-400'
-                : siteHealth === 'Under attack' || siteHealth === 'Incident confirmed'
+                : displayStatus === 'Under attack' || displayStatus === 'Incident confirmed'
                 ? 'text-red-400'
                 : 'text-slate-400'
             }`}
@@ -175,7 +187,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </span>
         </div>
         <span className={`text-xs font-mono px-2 py-0.5 rounded border shrink-0 ${badgeTone}`}>
-          {siteHealth}
+          {displayStatus}
         </span>
       </div>
 

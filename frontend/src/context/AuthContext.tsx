@@ -5,7 +5,9 @@ import {
   getApiUrl,
   hasSessionHint,
   SESSION_EXPIRED_EVENT,
+  SessionExpiredDetail,
   setSessionToken,
+  SUPERSEDED_SESSION_MESSAGE,
 } from '../utils/apiConfig';
 
 export interface AuthenticatedUser {
@@ -48,7 +50,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const refreshSession = useCallback(async () => {
     try {
-      const res = await apiFetch('/api/auth/me', { timeoutMs: 8000 });
+      const res = await apiFetch('/api/auth/me', { timeoutMs: 20_000, retries: 2 });
       if (res.ok) {
         const data = await res.json();
         if (data?.user) {
@@ -57,8 +59,47 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           return;
         }
       }
+      if (res.status === 401 || res.status === 403) {
+        const hdr = (res.headers.get('X-NexusGuard-Session-Status') || '').toLowerCase();
+        const body = await res.clone().json().catch(() => ({}));
+        const detailText = typeof body?.detail === 'string' ? body.detail : '';
+        const isSuperseded =
+          hdr === 'superseded' || detailText.toLowerCase().includes('another device');
+        const isDisabled =
+          hdr === 'account_disabled' || detailText.toLowerCase().includes('disabled');
+        setUser(null);
+        clearSessionToken();
+        if (isSuperseded) {
+          setSessionNotice({ tone: 'warning', message: SUPERSEDED_SESSION_MESSAGE });
+        } else if (isDisabled) {
+          setSessionNotice({
+            tone: 'warning',
+            message: detailText || 'Your account has been disabled by an administrator.',
+          });
+        }
+        setAuthStatus('unauthenticated');
+        return;
+      }
+      // Transient 5xx/timeout during Render cold start: retry once before falling back
+      if (hasSessionHint()) {
+        await new Promise((r) => setTimeout(r, 1500));
+        const retryRes = await apiFetch('/api/auth/me', { timeoutMs: 20_000, retries: 1 });
+        if (retryRes.ok) {
+          const data = await retryRes.json();
+          if (data?.user) {
+            setUser(data.user);
+            setAuthStatus('authenticated');
+            return;
+          }
+        }
+        if (retryRes.status === 401 || retryRes.status === 403) {
+          setUser(null);
+          clearSessionToken();
+          setAuthStatus('unauthenticated');
+          return;
+        }
+      }
       setUser(null);
-      clearSessionToken();
       setAuthStatus('unauthenticated');
     } catch {
       setUser(null);
@@ -71,12 +112,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [refreshSession]);
 
   useEffect(() => {
-    const handleExpired = () => {
+    const handleExpired = (ev: Event) => {
+      const customEv = ev as CustomEvent<SessionExpiredDetail | undefined>;
+      const reason = customEv?.detail?.reason;
+      const msg =
+        customEv?.detail?.message ||
+        (reason === 'superseded'
+          ? SUPERSEDED_SESSION_MESSAGE
+          : 'Your session has expired. Sign in again to continue.');
       setUser(null);
       setAuthStatus('unauthenticated');
       setSessionNotice({
         tone: 'warning',
-        message: 'Your session has expired. Sign in again to continue.',
+        message: msg,
       });
     };
 

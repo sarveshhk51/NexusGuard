@@ -109,6 +109,8 @@ const AuthenticatedAppShell: React.FC = () => {
   const { user, logout } = useAuth();
   const [currentTab, setCurrentTab] = useState<NavigationTab>(() => parseTabFromPathname());
   const [sites, setSites] = useState<MonitoredSite[]>([]);
+  const [sitesLoaded, setSitesLoaded] = useState(false);
+  const [sitesLoading, setSitesLoading] = useState(true);
   const [selectedSiteId, setSelectedSiteId] = useState<number | null>(null);
   const [metrics, setMetrics] = useState<MetricCardData[]>(EMPTY_METRICS);
   const [alertsTimeseries, setAlertsTimeseries] = useState<AlertTimeSeriesPoint[]>([]);
@@ -152,8 +154,8 @@ const AuthenticatedAppShell: React.FC = () => {
   const loadSites = useCallback(async (force = false) => {
     try {
       const [healthRes, list] = await Promise.all([
-        apiFetch('/api/health', { timeoutMs: 8000 }),
-        apiFetchCachedJson<MonitoredSite[]>('/api/sites', { ttlMs: 10_000, forceRefresh: force }),
+        apiFetch('/api/health', { timeoutMs: 15_000, retries: 1 }),
+        apiFetchCachedJson<MonitoredSite[]>('/api/sites', { ttlMs: 10_000, forceRefresh: force, timeoutMs: 15_000 }),
       ]);
       setApiOnline(healthRes.ok);
       if (Array.isArray(list)) {
@@ -168,6 +170,9 @@ const AuthenticatedAppShell: React.FC = () => {
       }
     } catch {
       setApiOnline(false);
+    } finally {
+      setSitesLoaded(true);
+      setSitesLoading(false);
     }
   }, []);
 
@@ -421,6 +426,11 @@ const AuthenticatedAppShell: React.FC = () => {
     onSchemaUpdated: handleSchemaUpdated,
     onSiteDeleted: handleSiteDeleted,
     onDeviceUpdated: handleDeviceUpdated,
+    onIncidentUpdated: () => {
+      invalidateApiCache('/api/sites');
+      loadSites(true);
+      loadTelemetryAggregates(true);
+    },
   });
 
   clearEventsRef.current = clearEvents;
@@ -460,6 +470,39 @@ const AuthenticatedAppShell: React.FC = () => {
     }
   }, [selectedSite, handleSiteUpdated]);
 
+  const handleTransitionIncident = useCallback(async (incidentId: string, targetStatus: string, note?: string) => {
+    try {
+      const res = await apiFetch(`/api/incidents/${encodeURIComponent(incidentId)}/transition`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_status: targetStatus, note }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.site) {
+          handleSiteUpdated(data.site);
+        }
+        invalidateApiCache('/api/');
+        setEventVersion((v) => v + 1);
+        await Promise.all([loadSites(true), loadTelemetryAggregates(true)]);
+      }
+    } catch {
+      // handled cleanly via backend state
+    }
+  }, [handleSiteUpdated, loadSites, loadTelemetryAggregates]);
+
+  const handleRunDiagnostic = useCallback(async (siteId: number) => {
+    try {
+      const res = await apiFetch(`/api/sites/${siteId}/integration-diagnostic`, {
+        method: 'POST',
+      });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    }
+  }, []);
+
   const handleMarkSiteHealthy = useCallback(async (explicitSiteId?: number) => {
     const targetId = explicitSiteId || selectedSite?.id;
     if (!targetId) return;
@@ -490,6 +533,9 @@ const AuthenticatedAppShell: React.FC = () => {
   const renderContent = () => {
     switch (currentTab) {
       case 'dashboard':
+        if (!sitesLoaded) {
+          return <ViewSkeleton />;
+        }
         return (
           <DashboardView
             metrics={metrics}
@@ -497,6 +543,8 @@ const AuthenticatedAppShell: React.FC = () => {
             sourceBreakdownData={sourceBreakdown}
             sites={sites}
             selectedSite={selectedSite}
+            sitesLoading={!sitesLoaded && sitesLoading}
+            apiOnline={apiOnline}
             events={events}
             isPaused={isPaused}
             connectionStatus={connectionStatus}
@@ -515,6 +563,8 @@ const AuthenticatedAppShell: React.FC = () => {
             onSiteCreated={handleSiteCreated}
             onSiteDeleted={handleSiteDeleted}
             onToggleIncident={handleToggleIncident}
+            onTransitionIncident={handleTransitionIncident}
+            onRunDiagnostic={handleRunDiagnostic}
             onMarkHealthy={() => handleMarkSiteHealthy()}
             markingHealthy={markingHealthy}
             activeBlockedCount={activeBlockedCount}
@@ -607,6 +657,8 @@ const AuthenticatedAppShell: React.FC = () => {
         onSelectTab={navigateTab}
         unresolvedAlertCount={criticalAlertCount}
         selectedSite={selectedSite}
+        sitesLoading={!sitesLoaded && sitesLoading}
+        apiOnline={apiOnline}
         isMobileOpen={isMobileNavOpen}
         onCloseMobile={() => setIsMobileNavOpen(false)}
         userName={user?.full_name || user?.email || 'Analyst'}
@@ -622,6 +674,7 @@ const AuthenticatedAppShell: React.FC = () => {
           wsStatus={connectionStatus}
           isStale={isStale}
           apiOnline={apiOnline}
+          sitesLoading={!sitesLoaded && sitesLoading}
           selectedSite={selectedSite}
           lastUpdatedAt={lastUpdatedAt}
           onOpenMobileMenu={() => setIsMobileNavOpen(true)}

@@ -1,7 +1,13 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { MonitoredSite, SecurityEvent, SeverityLevel } from '../types/soc';
 import { formatRelativeTime } from '../utils/formatters';
-import { WS_BASE_URL, apiFetch, getSessionToken, notifySessionExpired } from '../utils/apiConfig';
+import {
+  WS_BASE_URL,
+  apiFetch,
+  getSessionToken,
+  notifySessionExpired,
+  SUPERSEDED_SESSION_MESSAGE,
+} from '../utils/apiConfig';
 
 export type WsConnectionStatus = 'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED' | 'PAUSED';
 
@@ -14,6 +20,7 @@ interface UseLiveTelemetryOptions {
   onSchemaUpdated?: (payload: { site_id: number; changed: boolean; site: MonitoredSite }) => void;
   onSiteDeleted?: (deletedSiteId: number) => void;
   onDeviceUpdated?: () => void;
+  onIncidentUpdated?: () => void;
 }
 
 export function mapApiEventToSecurityEvent(item: any, isNew = false): SecurityEvent {
@@ -60,6 +67,7 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
     onSchemaUpdated,
     onSiteDeleted,
     onDeviceUpdated,
+    onIncidentUpdated,
   } = options;
 
   const [events, setEvents] = useState<SecurityEvent[]>([]);
@@ -77,6 +85,7 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
   const onSchemaUpdatedRef = useRef(onSchemaUpdated);
   const onSiteDeletedRef = useRef(onSiteDeleted);
   const onDeviceUpdatedRef = useRef(onDeviceUpdated);
+  const onIncidentUpdatedRef = useRef(onIncidentUpdated);
   const wsOpenRef = useRef(false);
   const knownEventIdsRef = useRef<Set<string>>(new Set());
   const initialLoadedRef = useRef(false);
@@ -88,6 +97,7 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
   onSchemaUpdatedRef.current = onSchemaUpdated;
   onSiteDeletedRef.current = onSiteDeleted;
   onDeviceUpdatedRef.current = onDeviceUpdated;
+  onIncidentUpdatedRef.current = onIncidentUpdated;
 
   const fetchRealEvents = useCallback(async () => {
     if (!enabled) return;
@@ -293,6 +303,20 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
             ) {
               setLastUpdatedAt(new Date().toISOString());
               onDeviceUpdatedRef.current?.();
+            } else if (parsed.type === 'incident_updated') {
+              setLastUpdatedAt(new Date().toISOString());
+              if (parsed.site) {
+                onSiteStatusRef.current?.(parsed.site);
+              }
+              onIncidentUpdatedRef.current?.();
+            } else if (parsed.type === 'session_revoked') {
+              deletedByServer = true;
+              ws?.close();
+              const isSuperseded = parsed.reason === 'superseded';
+              notifySessionExpired({
+                reason: isSuperseded ? 'superseded' : 'account_disabled',
+                message: parsed.detail || SUPERSEDED_SESSION_MESSAGE,
+              });
             }
           } catch {
             // ignore non-JSON heartbeat pongs
@@ -315,7 +339,9 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
             setConnectionStatus('DISCONNECTED');
             setIsStale(true);
             const reason = (closeEvent.reason || '').toLowerCase();
-            if (!reason || reason.includes('auth')) {
+            if (reason.includes('superseded')) {
+              notifySessionExpired({ reason: 'superseded', message: SUPERSEDED_SESSION_MESSAGE });
+            } else if (!reason || reason.includes('auth')) {
               notifySessionExpired();
             }
             return;

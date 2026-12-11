@@ -240,7 +240,8 @@ export const UsersView: React.FC<UsersViewProps> = ({ sites = [] }) => {
                     <th className="py-1.5 pr-3">Name</th>
                     <th className="py-1.5 pr-3">Email</th>
                     <th className="py-1.5 pr-3">Role</th>
-                    <th className="py-1.5">Status</th>
+                    <th className="py-1.5 pr-3">Status</th>
+                    <th className="py-1.5 text-right">Access</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-soc-border/60 text-slate-200">
@@ -249,7 +250,29 @@ export const UsersView: React.FC<UsersViewProps> = ({ sites = [] }) => {
                       <td className="py-2 pr-3">{m.full_name}</td>
                       <td className="py-2 pr-3 font-mono">{m.email}</td>
                       <td className="py-2 pr-3 font-mono uppercase text-blue-300">{m.role}</td>
-                      <td className="py-2 text-emerald-300">{m.is_active ? 'Active' : 'Disabled'}</td>
+                      <td className={`py-2 pr-3 ${m.is_active ? 'text-emerald-300' : 'text-rose-300'}`}>
+                        {m.is_active ? 'Active' : 'Disabled'}
+                      </td>
+                      <td className="py-2 text-right">
+                        {m.id !== user?.id && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const res = await apiFetch(`/api/auth/users/${m.id}/status`, {
+                                method: 'PATCH',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ is_active: !m.is_active }),
+                              });
+                              if (res.ok) {
+                                await loadWorkspaceUsers();
+                              }
+                            }}
+                            className="px-2 py-0.5 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-[11px] text-slate-200 cursor-pointer"
+                          >
+                            {m.is_active ? 'Disable' : 'Enable'}
+                          </button>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
