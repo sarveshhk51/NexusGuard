@@ -15,6 +15,13 @@ import {
   SourceBreakdownPoint,
 } from './types/soc';
 import { apiFetch, apiFetchCachedJson, invalidateApiCache } from './utils/apiConfig';
+import {
+  ClientIdentityInfo,
+  ensureBrowserDeviceId,
+  fetchClientIdentity,
+  registerCurrentDevice,
+  sendCurrentDeviceHeartbeat,
+} from './utils/deviceIdentity';
 
 const DashboardView = lazy(() =>
   import('./components/views/DashboardView').then((m) => ({ default: m.DashboardView }))
@@ -110,6 +117,9 @@ const AuthenticatedAppShell: React.FC = () => {
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
   const [schemaVersion, setSchemaVersion] = useState(0);
   const [eventVersion, setEventVersion] = useState(0);
+  const [deviceVersion, setDeviceVersion] = useState(0);
+  const [clientIdentity, setClientIdentity] = useState<ClientIdentityInfo | null>(null);
+  const [deviceRevokedMessage, setDeviceRevokedMessage] = useState<string | null>(null);
   const [activeBlockedCount, setActiveBlockedCount] = useState(0);
   const [criticalAlertModalEvent, setCriticalAlertModalEvent] = useState<SecurityEvent | null>(null);
   const [markingHealthy, setMarkingHealthy] = useState(false);
@@ -277,6 +287,65 @@ const AuthenticatedAppShell: React.FC = () => {
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, [loadSites, loadTelemetryAggregates, loadActiveBlockedCount]);
 
+  useEffect(() => {
+    let active = true;
+    const devId = ensureBrowserDeviceId();
+
+    const syncIdentityAndDevice = async () => {
+      try {
+        const [ident, regRes] = await Promise.all([
+          fetchClientIdentity(),
+          registerCurrentDevice({
+            device_id: devId,
+            target_id: selectedSiteId,
+            device_name: user?.full_name ? `${user.full_name} Browser` : 'NexusGuard SOC Browser',
+          }),
+        ]);
+        if (!active) return;
+        if (ident) setClientIdentity(ident);
+        if (regRes && 'revoked' in regRes) {
+          setDeviceRevokedMessage(regRes.detail);
+        } else if (regRes) {
+          setDeviceRevokedMessage(null);
+          setDeviceVersion((v) => v + 1);
+        }
+      } catch {
+        // handled cleanly via unavailable state
+      }
+    };
+
+    syncIdentityAndDevice();
+
+    const hbTimer = setInterval(async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const hb = await sendCurrentDeviceHeartbeat({
+          device_id: devId,
+          target_id: selectedSiteId,
+        });
+        if (!active) return;
+        if (hb && 'revoked' in hb) {
+          setDeviceRevokedMessage(hb.detail);
+        } else if (hb && hb.ip_changed) {
+          const ident = await fetchClientIdentity();
+          if (active && ident) setClientIdentity(ident);
+          setDeviceVersion((v) => v + 1);
+        }
+      } catch {
+        // non-fatal heartbeat error
+      }
+    }, 45_000);
+
+    return () => {
+      active = false;
+      clearInterval(hbTimer);
+    };
+  }, [selectedSiteId, user?.full_name]);
+
+  const handleDeviceUpdated = useCallback(() => {
+    setDeviceVersion((v) => v + 1);
+  }, []);
+
   const handleSiteUpdated = useCallback((updated: MonitoredSite) => {
     invalidateApiCache('/api/sites');
     setSites((prev) => {
@@ -351,6 +420,7 @@ const AuthenticatedAppShell: React.FC = () => {
     onSecurityEvent: handleSecurityEvent,
     onSchemaUpdated: handleSchemaUpdated,
     onSiteDeleted: handleSiteDeleted,
+    onDeviceUpdated: handleDeviceUpdated,
   });
 
   clearEventsRef.current = clearEvents;
@@ -502,7 +572,16 @@ const AuthenticatedAppShell: React.FC = () => {
       case 'events':
         return <EventsView events={rawEvents} siteId={selectedSite?.id ?? null} />;
       case 'monitoring':
-        return <MonitoringView selectedSite={selectedSite} wsStatus={connectionStatus} />;
+        return (
+          <MonitoringView
+            selectedSite={selectedSite}
+            wsStatus={connectionStatus}
+            clientIdentity={clientIdentity}
+            deviceVersion={deviceVersion}
+            deviceRevokedMessage={deviceRevokedMessage}
+            onDeviceChanged={handleDeviceUpdated}
+          />
+        );
       case 'users':
         return <UsersView sites={sites} />;
       case 'settings':

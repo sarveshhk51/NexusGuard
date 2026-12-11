@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Flame, X, ShieldAlert, CheckCircle2, AlertOctagon, Terminal, ArrowRight, Send, Shuffle, Unlock, Trash2 } from 'lucide-react';
 import { SecurityEvent } from '../../types/soc';
 import { apiFetch } from '../../utils/apiConfig';
+import { fetchClientIdentity } from '../../utils/deviceIdentity';
 
 interface AttackSimulatorModalProps {
   isOpen: boolean;
@@ -15,26 +16,32 @@ export const AttackSimulatorModal: React.FC<AttackSimulatorModalProps> = ({
   onEventInjected
 }) => {
   const [scenario, setScenario] = useState<string>('decoy_breach');
-  const [attackerIp, setAttackerIp] = useState('185.220.101.88');
+  const [attackerIp, setAttackerIp] = useState('');
+  const [observedClientIp, setObservedClientIp] = useState<string | null>(null);
   const [attackerUser, setAttackerUser] = useState('apt29_operator');
   const [isRunning, setIsRunning] = useState(false);
   const [result, setResult] = useState<any | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [unblockMessage, setUnblockMessage] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    fetchClientIdentity().then((info) => {
+      if (!active || !info?.observed_ip) return;
+      setObservedClientIp(info.observed_ip);
+      setAttackerIp((curr) => curr || info.observed_ip || '');
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   const handleRandomize = () => {
-    const octet1 = [45, 185, 103, 194, 91, 198, 172][Math.floor(Math.random() * 7)];
-    const octet2 = Math.floor(Math.random() * 250) + 1;
-    const octet3 = Math.floor(Math.random() * 250) + 1;
-    const octet4 = Math.floor(Math.random() * 250) + 1;
-    const newIp = `${octet1}.${octet2}.${octet3}.${octet4}`;
-
     const handles = ['apt29_operator', 'infiltrator_007', 'cyber_crawler', 'dark_phantom', 'red_mimic', 'honey_breaker'];
     const newUser = handles[Math.floor(Math.random() * handles.length)];
 
-    setAttackerIp(newIp);
+    setAttackerIp(observedClientIp || '');
     setAttackerUser(newUser);
     setResult(null);
     setUnblockMessage(null);
@@ -47,14 +54,17 @@ export const AttackSimulatorModal: React.FC<AttackSimulatorModalProps> = ({
     setUnblockMessage(null);
 
     try {
+      const payloadBody: Record<string, any> = {
+        scenario,
+        attacker_user: attackerUser,
+      };
+      if (attackerIp.trim()) {
+        payloadBody.attacker_ip = attackerIp.trim();
+      }
       const res = await apiFetch('/api/defense/simulate-attack', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          scenario,
-          attacker_ip: attackerIp,
-          attacker_user: attackerUser,
-        }),
+        body: JSON.stringify(payloadBody),
       });
 
       if (!res.ok) {
@@ -153,25 +163,25 @@ export const AttackSimulatorModal: React.FC<AttackSimulatorModalProps> = ({
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-[10px] text-slate-400 uppercase font-bold mr-1">Quick Presets:</span>
             <button
-              onClick={() => { setScenario('decoy_breach'); setAttackerIp('185.220.101.88'); setAttackerUser('apt29_operator'); }}
+              onClick={() => { setScenario('decoy_breach'); setAttackerIp(observedClientIp || ''); setAttackerUser('apt29_operator'); }}
               className="px-2 py-0.5 rounded text-[10px] bg-rose-950/70 border border-rose-800 text-rose-300 hover:bg-rose-900 cursor-pointer"
             >
               🇷🇺 APT29 Honeytoken
             </button>
             <button
-              onClick={() => { setScenario('brute_force'); setAttackerIp('45.154.255.77'); setAttackerUser('vault_exfil_bot'); }}
+              onClick={() => { setScenario('brute_force'); setAttackerIp(observedClientIp || ''); setAttackerUser('vault_exfil_bot'); }}
               className="px-2 py-0.5 rounded text-[10px] bg-amber-950/70 border border-amber-800 text-amber-300 hover:bg-amber-900 cursor-pointer"
             >
               🕷️ Payment Vault
             </button>
             <button
-              onClick={() => { setScenario('reconnaissance'); setAttackerIp('198.51.100.42'); setAttackerUser('shodan_crawler'); }}
+              onClick={() => { setScenario('reconnaissance'); setAttackerIp(observedClientIp || ''); setAttackerUser('shodan_crawler'); }}
               className="px-2 py-0.5 rounded text-[10px] bg-blue-950/70 border border-blue-800 text-blue-300 hover:bg-blue-900 cursor-pointer"
             >
               🤖 Schema Scan
             </button>
             <button
-              onClick={() => { setScenario('benign_query'); setAttackerIp('192.168.1.105'); setAttackerUser('customer_portal'); }}
+              onClick={() => { setScenario('benign_query'); setAttackerIp(observedClientIp || ''); setAttackerUser('customer_portal'); }}
               className="px-2 py-0.5 rounded text-[10px] bg-emerald-950/70 border border-emerald-800 text-emerald-300 hover:bg-emerald-900 cursor-pointer"
             >
               🟢 Benign Customer

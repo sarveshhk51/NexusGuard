@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   Terminal, 
   Flame, 
@@ -13,6 +13,7 @@ import {
   Trash2
 } from 'lucide-react';
 import { apiFetch } from '../../utils/apiConfig';
+import { fetchClientIdentity } from '../../utils/deviceIdentity';
 import { SecurityEvent } from '../../types/soc';
 
 interface LiveAttackArenaViewProps {
@@ -21,7 +22,6 @@ interface LiveAttackArenaViewProps {
 
 interface ThreatPersona {
   name: string;
-  ip: string;
   user: string;
   scenario: 'decoy_breach' | 'reconnaissance' | 'brute_force' | 'honeytoken_canary' | 'privilege_escalation' | 'benign_query';
   desc: string;
@@ -30,42 +30,36 @@ interface ThreatPersona {
 const PERSONA_PRESETS: ThreatPersona[] = [
   {
     name: '🇷🇺 APT29 Infiltrator',
-    ip: '185.220.101.88',
     user: 'apt29_operator',
     scenario: 'decoy_breach',
     desc: 'Targeting honeytoken admin credentials'
   },
   {
     name: '🤖 Shodan Recon Bot',
-    ip: '198.51.100.42',
     user: 'shodan_recon_bot',
     scenario: 'reconnaissance',
     desc: 'Crawling schema metadata'
   },
   {
     name: '🕷️ Hive Ransomware',
-    ip: '45.154.255.77',
     user: 'vault_exfil_bot',
     scenario: 'brute_force',
     desc: 'Attempting mass payment vault exfiltration'
   },
   {
     name: '🔑 API Token Thief',
-    ip: '103.152.18.34',
     user: 'token_hunter',
     scenario: 'honeytoken_canary',
     desc: 'Extracting synthetic API auth seeds'
   },
   {
     name: '🧑‍💻 Rogue Insider',
-    ip: '10.0.4.15',
     user: 'sys_admin_rogue',
     scenario: 'privilege_escalation',
     desc: 'Modifying shadow administrator privileges'
   },
   {
     name: '🟢 Normal Customer',
-    ip: '192.168.1.105',
     user: 'store_customer',
     scenario: 'benign_query',
     desc: 'Legitimate shop customer (BENIGN - Not blocked)'
@@ -74,13 +68,24 @@ const PERSONA_PRESETS: ThreatPersona[] = [
 
 export const LiveAttackArenaView: React.FC<LiveAttackArenaViewProps> = ({ onAttackSimulated }) => {
   const [scenario, setScenario] = useState<string>('decoy_breach');
-  const [attackerIp, setAttackerIp] = useState('185.220.101.88');
+  const [attackerIp, setAttackerIp] = useState('');
+  const [observedClientIp, setObservedClientIp] = useState<string | null>(null);
   const [attackerUser, setAttackerUser] = useState('apt29_operator');
   const [customQuery, setCustomQuery] = useState("SELECT username, password_hash FROM nexusguard_decoy.admin_credentials WHERE '1'='1' --");
   const [terminalLogs, setTerminalLogs] = useState<string[]>([
     `[${new Date().toLocaleTimeString()}] [INIT] Attacker terminal online. Target port: 3306 / 5432.`,
-    `[${new Date().toLocaleTimeString()}] [READY] Select a threat actor profile or roll a random one to execute live attacks.`
+    `[${new Date().toLocaleTimeString()}] [READY] Select a threat actor profile or trigger a live simulation.`
   ]);
+
+  useEffect(() => {
+    let active = true;
+    fetchClientIdentity().then((info) => {
+      if (!active || !info?.observed_ip) return;
+      setObservedClientIp(info.observed_ip);
+      setAttackerIp((curr) => curr || info.observed_ip || '');
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
   const [isExecuting, setIsExecuting] = useState(false);
   const [activeStage, setActiveStage] = useState<number>(0);
   const [pipelineState, setPipelineState] = useState<{
@@ -119,23 +124,20 @@ export const LiveAttackArenaView: React.FC<LiveAttackArenaViewProps> = ({ onAtta
   };
 
   const selectPersona = (p: ThreatPersona) => {
-    setAttackerIp(p.ip);
+    const effectiveIp = observedClientIp || attackerIp || 'server-observed';
+    setAttackerIp(observedClientIp || '');
     setAttackerUser(p.user);
     setScenario(p.scenario);
     setCustomQuery(getQueryForScenario(p.scenario));
     const now = new Date().toLocaleTimeString();
     setTerminalLogs(prev => [
       ...prev,
-      `[${now}] [PROFILE] Switched to ${p.name} (IP: ${p.ip}, User: ${p.user})`
+      `[${now}] [PROFILE] Switched to ${p.name} (IP: ${effectiveIp}, User: ${p.user})`
     ]);
   };
 
   const handleRandomizeActor = () => {
-    const octet1 = [45, 185, 103, 194, 91, 198, 172][Math.floor(Math.random() * 7)];
-    const octet2 = Math.floor(Math.random() * 250) + 1;
-    const octet3 = Math.floor(Math.random() * 250) + 1;
-    const octet4 = Math.floor(Math.random() * 250) + 1;
-    const newIp = `${octet1}.${octet2}.${octet3}.${octet4}`;
+    const newIp = observedClientIp || '';
 
     const handles = [
       'dark_phantom', 'infiltrator_x', 'shadow_scan', 'fin8_bot',
@@ -155,7 +157,7 @@ export const LiveAttackArenaView: React.FC<LiveAttackArenaViewProps> = ({ onAtta
     const now = new Date().toLocaleTimeString();
     setTerminalLogs(prev => [
       ...prev,
-      `[${now}] [SHUFFLE] Generated fresh threat actor: ${newUser}@${newIp} (${newScen.toUpperCase()})`
+      `[${now}] [SHUFFLE] Selected actor: ${newUser}@${newIp || 'server-observed'} (${newScen.toUpperCase()})`
     ]);
   };
 
@@ -178,7 +180,7 @@ export const LiveAttackArenaView: React.FC<LiveAttackArenaViewProps> = ({ onAtta
 
     setTerminalLogs(prev => [
       ...prev,
-      `\n[${timeStr}] > [ATTACK] Sending payload from ${attackerUser}@${attackerIp}:`,
+      `\n[${timeStr}] > [ATTACK] Sending payload from ${attackerUser}@${attackerIp || 'server-observed'}:`,
       `  ${query}`,
       `[*] Connecting to target database gateway...`
     ]);
@@ -189,15 +191,18 @@ export const LiveAttackArenaView: React.FC<LiveAttackArenaViewProps> = ({ onAtta
       setPipelineState(prev => ({ ...prev, intercepted: true }));
       setActiveStage(2);
 
+      const reqBody: Record<string, any> = {
+        scenario,
+        attacker_user: attackerUser,
+        custom_query: query
+      };
+      if (attackerIp.trim()) {
+        reqBody.attacker_ip = attackerIp.trim();
+      }
       const res = await apiFetch('/api/defense/simulate-attack', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          scenario,
-          attacker_ip: attackerIp,
-          attacker_user: attackerUser,
-          custom_query: query
-        }),
+        body: JSON.stringify(reqBody),
       });
 
       if (!res.ok) {
@@ -435,13 +440,13 @@ export const LiveAttackArenaView: React.FC<LiveAttackArenaViewProps> = ({ onAtta
               key={idx}
               onClick={() => selectPersona(p)}
               className={`p-2 rounded border text-left transition-all cursor-pointer ${
-                attackerIp === p.ip
+                attackerUser === p.user && scenario === p.scenario
                   ? 'bg-rose-950/80 border-rose-500 text-rose-200 shadow-md font-bold'
                   : 'bg-slate-800/50 border-slate-700/60 text-slate-300 hover:bg-slate-800'
               }`}
             >
               <div className="font-bold truncate text-[11px]">{p.name}</div>
-              <div className="text-[10px] text-amber-300/90 truncate">{p.ip}</div>
+              <div className="text-[10px] text-amber-300/90 truncate">{p.user}</div>
             </button>
           ))}
         </div>

@@ -13,6 +13,7 @@ interface UseLiveTelemetryOptions {
   onSecurityEvent?: (event: SecurityEvent) => void;
   onSchemaUpdated?: (payload: { site_id: number; changed: boolean; site: MonitoredSite }) => void;
   onSiteDeleted?: (deletedSiteId: number) => void;
+  onDeviceUpdated?: () => void;
 }
 
 export function mapApiEventToSecurityEvent(item: any, isNew = false): SecurityEvent {
@@ -58,6 +59,7 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
     onSecurityEvent,
     onSchemaUpdated,
     onSiteDeleted,
+    onDeviceUpdated,
   } = options;
 
   const [events, setEvents] = useState<SecurityEvent[]>([]);
@@ -74,6 +76,7 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
   const onSecurityEventRef = useRef(onSecurityEvent);
   const onSchemaUpdatedRef = useRef(onSchemaUpdated);
   const onSiteDeletedRef = useRef(onSiteDeleted);
+  const onDeviceUpdatedRef = useRef(onDeviceUpdated);
   const wsOpenRef = useRef(false);
   const knownEventIdsRef = useRef<Set<string>>(new Set());
   const initialLoadedRef = useRef(false);
@@ -84,6 +87,7 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
   onSecurityEventRef.current = onSecurityEvent;
   onSchemaUpdatedRef.current = onSchemaUpdated;
   onSiteDeletedRef.current = onSiteDeleted;
+  onDeviceUpdatedRef.current = onDeviceUpdated;
 
   const fetchRealEvents = useCallback(async () => {
     if (!enabled) return;
@@ -282,6 +286,13 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
                 ws?.close();
               }
               onSiteDeletedRef.current?.(deletedId);
+            } else if (
+              parsed.type === 'device_registered' ||
+              parsed.type === 'device_updated' ||
+              parsed.type === 'device_revoked'
+            ) {
+              setLastUpdatedAt(new Date().toISOString());
+              onDeviceUpdatedRef.current?.();
             }
           } catch {
             // ignore non-JSON heartbeat pongs
