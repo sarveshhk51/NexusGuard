@@ -258,3 +258,23 @@ def test_vercel_api_index_rewrite_restores_console_root_and_api_paths():
         assert status_res.json()["requires_target_prompt"] is True
 
         assert client.get("/api/index?__ng_path=/nonexistent-route").status_code == 404
+
+
+def test_placeholder_api_key_rejected_cleanly(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("NEXUSGUARD_API_KEY", "<SAME_NG_LIVE_KEY_AS_EMPLOYEE_PORTAL>")
+    monkeypatch.setenv("TARGET_PORTAL_URL", "https://<your-employee-portal.vercel.app>")
+    console_mod.console_state.active_target_url = None
+    console_mod.console_state.active_device_session_id = None
+
+    with TestClient(console_mod.app) as client:
+        health = client.get("/health").json()
+        assert health["key_configured"] is False
+        assert health["backend_configured"] is True
+
+        status = client.get("/api/console/target-status").json()
+        assert status["suggested_target_url"] == "https://nexus-guard-emp.vercel.app"
+
+        res = client.post("/api/console/connect", json={"target_url": "https://nexus-guard-emp.vercel.app"})
+        assert res.status_code == 503
+        assert "placeholder" in res.json()["detail"].lower()
