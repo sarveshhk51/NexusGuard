@@ -101,14 +101,23 @@ def _client_ip(request: Request) -> str:
     return "127.0.0.1"
 
 
-def _verify_hmac_headers(request: Request, target_domain: Optional[str] = None) -> None:
+async def _verify_hmac_headers(request: Request, target_domain: Optional[str] = None) -> None:
     ts = request.headers.get("x-nexusguard-test-timestamp", "")
     nonce = request.headers.get("x-nexusguard-test-nonce", "")
     sig = request.headers.get("x-nexusguard-test-signature", "")
+    sig_version = request.headers.get("x-nexusguard-test-sig-version", "v2")
     domain = target_domain or request.headers.get("x-nexusguard-site-domain", "")
+    raw_body = await request.body()
 
     ok, err_code, err_detail = portal_state.ng_client.verify_signed_request_detailed(
-        timestamp=ts, nonce=nonce, signature=sig, domain=domain
+        timestamp=ts,
+        nonce=nonce,
+        signature=sig,
+        domain=domain,
+        method=request.method,
+        path=request.url.path,
+        body=raw_body,
+        sig_version=sig_version,
     )
     if not ok:
         raise HTTPException(
@@ -560,9 +569,9 @@ def get_payroll_runs(request: Request):
 # ---------------------------------------------------------------------------
 
 @app.get("/api/nexusguard/capabilities")
-def get_capabilities(request: Request):
+async def get_capabilities(request: Request):
     _ensure_databases_initialized()
-    _verify_hmac_headers(request)
+    await _verify_hmac_headers(request)
     return {
         "ready": True,
         "integration_version": "2.0.0",
@@ -579,9 +588,9 @@ def get_capabilities(request: Request):
 
 
 @app.post("/api/nexusguard/lab-session")
-def issue_lab_session(payload: LabSessionRequest, request: Request):
+async def issue_lab_session(payload: LabSessionRequest, request: Request):
     _ensure_databases_initialized()
-    _verify_hmac_headers(request, payload.site_domain)
+    await _verify_hmac_headers(request, payload.site_domain)
     ip = payload.source_ip or _client_ip(request)
     _assert_ip_not_blocked(ip)
     sess = create_portal_session(
@@ -599,10 +608,10 @@ def issue_lab_session(payload: LabSessionRequest, request: Request):
 
 
 @app.get("/api/nexusguard/decoy-inspect")
-def inspect_decoy_database(request: Request):
+async def inspect_decoy_database(request: Request):
     """Return isolated nexusguard_decoy metadata and synthetic decoy rows only (never touches real DB)."""
     _ensure_databases_initialized()
-    _verify_hmac_headers(request)
+    await _verify_hmac_headers(request)
     decoy_meta = introspect_decoy_metadata(decoy_db_path=DECOY_DB_PATH)
     sample_records = query_decoy_salary_records(decoy_db_path=DECOY_DB_PATH)
     tables_out = []
@@ -858,7 +867,7 @@ async def _run_fixed_scenario(
 @app.post("/api/nexusguard/scenarios/execute")
 async def execute_scenario_endpoint(payload: ScenarioExecuteRequest, request: Request):
     _ensure_databases_initialized()
-    _verify_hmac_headers(request, payload.site_domain)
+    await _verify_hmac_headers(request, payload.site_domain)
     ip = payload.source_ip or _client_ip(request)
     return await _run_fixed_scenario(
         scenario_id=payload.scenario_id,
@@ -873,7 +882,7 @@ async def execute_scenario_endpoint(payload: ScenarioExecuteRequest, request: Re
 @app.post("/api/nexusguard/test/schema-enumeration")
 async def legacy_phase1_schema_enum_endpoint(request: Request):
     """Phase 1 compatibility endpoint delegating to critical_schema_enumeration."""
-    _verify_hmac_headers(request)
+    await _verify_hmac_headers(request)
     body = await request.json() if await request.body() else {}
     return await _run_fixed_scenario(
         scenario_id="critical_schema_enumeration",
@@ -886,8 +895,8 @@ async def legacy_phase1_schema_enum_endpoint(request: Request):
 
 
 @app.post("/api/nexusguard/containment/enforce")
-def enforce_target_containment(payload: ContainmentEnforceRequest, request: Request):
-    _verify_hmac_headers(request, payload.site_domain)
+async def enforce_target_containment(payload: ContainmentEnforceRequest, request: Request):
+    await _verify_hmac_headers(request, payload.site_domain)
     return enforce_containment(
         source_ip=payload.source_ip,
         device_session_id=payload.device_session_id,
@@ -898,8 +907,8 @@ def enforce_target_containment(payload: ContainmentEnforceRequest, request: Requ
 
 
 @app.post("/api/nexusguard/containment/verify")
-def verify_target_containment(payload: ContainmentVerifyRequest, request: Request):
-    _verify_hmac_headers(request, payload.site_domain)
+async def verify_target_containment(payload: ContainmentVerifyRequest, request: Request):
+    await _verify_hmac_headers(request, payload.site_domain)
     # Probe whether the revoked session or blocked IP would still be rejected by portal auth guard
     valid, reason, _ = validate_session_or_device(
         device_session_id=payload.device_session_id,
@@ -916,15 +925,15 @@ def verify_target_containment(payload: ContainmentVerifyRequest, request: Reques
 
 
 @app.post("/api/nexusguard/containment/unblock")
-def unblock_target_ip(payload: UnblockRequest, request: Request):
-    _verify_hmac_headers(request, payload.site_domain)
+async def unblock_target_ip(payload: UnblockRequest, request: Request):
+    await _verify_hmac_headers(request, payload.site_domain)
     removed = unblock_source_ip(payload.ip_address, state_path=AUTH_STATE_DB_PATH)
     return {"unblocked": removed, "ip_address": payload.ip_address}
 
 
 @app.post("/api/nexusguard/reset-attack-data")
-def reset_target_attack_data(payload: ResetAttackDataRequest, request: Request):
-    _verify_hmac_headers(request, payload.site_domain)
+async def reset_target_attack_data(payload: ResetAttackDataRequest, request: Request):
+    await _verify_hmac_headers(request, payload.site_domain)
     summary = reset_attack_state_only(state_path=AUTH_STATE_DB_PATH)
     return {
         "status": "reset",
