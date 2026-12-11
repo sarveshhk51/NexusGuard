@@ -230,3 +230,31 @@ def test_end_to_end_stealth_decoy_only_queries_and_immediate_block(tmp_path, mon
     finally:
         ng_app.dependency_overrides.clear()
         db.close()
+
+
+def test_vercel_api_index_rewrite_restores_console_root_and_api_paths():
+    import importlib.util
+    from pathlib import Path
+
+    v_spec = importlib.util.spec_from_file_location(
+        "ac_vercel_index", Path(__file__).resolve().parent / "api" / "index.py"
+    )
+    assert v_spec and v_spec.loader
+    v_mod = importlib.util.module_from_spec(v_spec)
+    v_spec.loader.exec_module(v_mod)
+    vercel_app = v_mod.app
+
+    with TestClient(vercel_app) as client:
+        home_res = client.get("/api/index?__ng_path=/")
+        assert home_res.status_code == 200
+        assert "BLACKSHELL" in home_res.text
+
+        health_res = client.get("/api/index?__ng_path=/health")
+        assert health_res.status_code == 200
+        assert health_res.json()["service"] == "BLACKSHELL Console"
+
+        status_res = client.get("/api/index?__ng_path=/api/console/target-status")
+        assert status_res.status_code == 200
+        assert status_res.json()["requires_target_prompt"] is True
+
+        assert client.get("/api/index?__ng_path=/nonexistent-route").status_code == 404
