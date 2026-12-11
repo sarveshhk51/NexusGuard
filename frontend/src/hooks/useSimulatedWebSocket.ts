@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { MonitoredSite, SecurityEvent, SeverityLevel } from '../types/soc';
 import { formatRelativeTime } from '../utils/formatters';
-import { WS_BASE_URL, apiFetch, notifySessionExpired } from '../utils/apiConfig';
+import { WS_BASE_URL, apiFetch, getSessionToken, notifySessionExpired } from '../utils/apiConfig';
 
 export type WsConnectionStatus = 'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED' | 'PAUSED';
 
@@ -177,7 +177,12 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
 
       try {
         const baseWsUrl = WS_BASE_URL.replace(/\/ws\/?$/, '') + '/ws/events';
-        const liveWsUrl = siteId ? `${baseWsUrl}?site_id=${encodeURIComponent(String(siteId))}` : baseWsUrl;
+        const params = new URLSearchParams();
+        if (siteId) params.set('site_id', String(siteId));
+        const fallbackToken = getSessionToken();
+        if (fallbackToken) params.set('token', fallbackToken);
+        const qs = params.toString();
+        const liveWsUrl = qs ? `${baseWsUrl}?${qs}` : baseWsUrl;
         ws = new WebSocket(liveWsUrl);
 
         ws.onopen = () => {
