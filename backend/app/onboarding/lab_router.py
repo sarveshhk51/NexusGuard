@@ -268,12 +268,72 @@ async def lab_connect_target(
             }
 
             cap_resp = await client.get(f"{safe_base}/api/nexusguard/capabilities", headers=headers)
+            if cap_resp.status_code == 401:
+                auth_code = cap_resp.headers.get("x-nexusguard-auth-code", "")
+                if auth_code == "INTEGRATION_NOT_CONFIGURED":
+                    detail = (
+                        "Target website capabilities check returned HTTP 401: "
+                        "target integration credential (NEXUSGUARD_API_KEY) is not configured or redeployed on the target."
+                    )
+                elif auth_code == "SITE_DOMAIN_MISMATCH":
+                    detail = (
+                        "Target website capabilities check returned HTTP 401: "
+                        f"NEXUSGUARD_SITE_DOMAIN on target does not match registered domain '{site.domain}'."
+                    )
+                else:
+                    detail = (
+                        "Target website capabilities check returned HTTP 401: "
+                        "target rejected HMAC capability signature (verify matching NEXUSGUARD_API_KEY)."
+                    )
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=detail,
+                    headers={"X-NexusGuard-Attachment-State": "authentication_required"},
+                )
+            if cap_resp.status_code == 403:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Target website capabilities check returned HTTP 403.",
+                    headers={"X-NexusGuard-Attachment-State": "authentication_required"},
+                )
+            if cap_resp.status_code in (404, 405, 422, 501):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Target website integration unsupported (capabilities returned HTTP {cap_resp.status_code}).",
+                    headers={"X-NexusGuard-Attachment-State": "integration_unsupported"},
+                )
             if cap_resp.status_code != 200:
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail=f"Target website capabilities check returned HTTP {cap_resp.status_code}.",
+                    headers={"X-NexusGuard-Attachment-State": "connection_failed"},
                 )
-            capabilities_data = cap_resp.json()
+            try:
+                capabilities_data = cap_resp.json()
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Target website capabilities check returned non-JSON payload (integration unsupported).",
+                    headers={"X-NexusGuard-Attachment-State": "integration_unsupported"},
+                )
+            if not isinstance(capabilities_data, dict) or not isinstance(capabilities_data.get("scenarios"), list):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Target website capabilities response failed schema validation (integration unsupported).",
+                    headers={"X-NexusGuard-Attachment-State": "integration_unsupported"},
+                )
+            cap_domain = (capabilities_data.get("site_domain") or "").strip().lower()
+            if (
+                cap_domain
+                and cap_domain not in LOCAL_HOSTS
+                and site.domain.lower() not in LOCAL_HOSTS
+                and cap_domain != site.domain.lower()
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Target identity mismatch: expected '{site.domain}', target reported '{cap_domain}'.",
+                    headers={"X-NexusGuard-Attachment-State": "integration_unsupported"},
+                )
 
             sess_resp = await client.post(
                 f"{safe_base}/api/nexusguard/lab-session",
@@ -286,19 +346,37 @@ async def lab_connect_target(
             )
             if sess_resp.status_code == 403:
                 err_detail = (sess_resp.json() if sess_resp.content else {}).get("detail") or "Target refused connection: IP blocked."
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=err_detail)
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=err_detail,
+                    headers={"X-NexusGuard-Attachment-State": "authentication_required"},
+                )
+            if sess_resp.status_code == 401:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Target website session initialization returned HTTP 401.",
+                    headers={"X-NexusGuard-Attachment-State": "authentication_required"},
+                )
             if sess_resp.status_code != 200:
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail=f"Target website declined terminal session initialization (HTTP {sess_resp.status_code}).",
+                    headers={"X-NexusGuard-Attachment-State": "connection_failed"},
                 )
             session_data = sess_resp.json()
     except HTTPException:
         raise
+    except httpx.TimeoutException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=f"Timed out checking capabilities at target website '{safe_base}': {exc}",
+            headers={"X-NexusGuard-Attachment-State": "connection_failed"},
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Could not connect to target website '{safe_base}': {exc}",
+            headers={"X-NexusGuard-Attachment-State": "connection_failed"},
         )
 
     supported = [
@@ -320,6 +398,10 @@ async def lab_connect_target(
     return {
         "connected": True,
         "target_ready": target_ready,
+        "target_registered": True,
+        "attachment_state": "target_verified" if target_ready else "integration_unsupported",
+        "integration_version": capabilities_data.get("integration_version") or "1.0.0",
+        "os_shell_access": False,
         "target_url": safe_base,
         "target_domain": site.domain,
         "decoy_only_enforced": True,
