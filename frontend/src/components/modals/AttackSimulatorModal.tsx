@@ -54,7 +54,6 @@ export const AttackSimulatorModal: React.FC<AttackSimulatorModalProps> = ({
           scenario,
           attacker_ip: attackerIp,
           attacker_user: attackerUser,
-          target_id: 1,
         }),
       });
 

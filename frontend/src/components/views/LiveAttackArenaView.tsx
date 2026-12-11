@@ -196,10 +196,13 @@ export const LiveAttackArenaView: React.FC<LiveAttackArenaViewProps> = ({ onAtta
           scenario,
           attacker_ip: attackerIp,
           attacker_user: attackerUser,
-          target_id: 1,
           custom_query: query
         }),
       });
+
+      if (!res.ok) {
+        throw new Error(`Simulation request failed (HTTP ${res.status})`);
+      }
 
       const data = await res.json();
       const isTriggered = data.detection_engine?.triggered;
@@ -308,7 +311,7 @@ export const LiveAttackArenaView: React.FC<LiveAttackArenaViewProps> = ({ onAtta
     ]);
 
     try {
-      const res = await apiFetch('/api/targets/1/schema', {
+      const res = await apiFetch('/api/sites', {
         headers: { 'X-Forwarded-For': attackerIp }
       });
 
