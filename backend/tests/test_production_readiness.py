@@ -477,3 +477,24 @@ def test_admin_system_infrastructure_endpoint_rbac_and_secret_safety(db_session,
         assert body["base_url"] == "https://nexusguard-1.onrender.com"
         assert body["render_api_configured"] is True
         assert "rnd_secret_token_must_not_expose" not in str(body)
+
+
+def test_cors_and_ws_scoped_origin_regex_rejects_broad_wildcards(monkeypatch):
+    from types import SimpleNamespace
+    from app.main import resolve_allowed_origin_regex
+    from app.websocket.router import _is_valid_ws_origin
+
+    for bad in (".*", "^.*$", "https://.*", "[unclosed"):
+        monkeypatch.setenv("CORS_ORIGIN_REGEX", bad)
+        assert resolve_allowed_origin_regex() is None
+
+    scoped = r"^https://nexusguard-[a-z0-9-]+\.vercel\.app$"
+    monkeypatch.setenv("CORS_ORIGIN_REGEX", scoped)
+    assert resolve_allowed_origin_regex() == scoped
+
+    state = SimpleNamespace(allowed_origins=[], allowed_origin_regex=scoped)
+    fake_app = SimpleNamespace(state=state)
+    ws_ok = SimpleNamespace(headers={"origin": "https://nexusguard-preview-123.vercel.app"}, app=fake_app)
+    ws_bad = SimpleNamespace(headers={"origin": "https://evil-site.vercel.app"}, app=fake_app)
+    assert _is_valid_ws_origin(ws_ok) is True
+    assert _is_valid_ws_origin(ws_bad) is False

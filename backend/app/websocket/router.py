@@ -4,6 +4,7 @@ Requires authenticated session cookie or Bearer token and scopes broadcasts by t
 """
 
 import logging
+import re
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status
 from sqlalchemy.orm import Session
 
@@ -23,7 +24,12 @@ def _is_valid_ws_origin(websocket: WebSocket) -> bool:
         # Non-browser clients / TestClient omit Origin; enforce Origin when browser-supplied
         return not IS_PRODUCTION
     allowed = getattr(websocket.app.state, "allowed_origins", []) or []
-    return origin in allowed
+    if origin in allowed:
+        return True
+    origin_regex = getattr(websocket.app.state, "allowed_origin_regex", None)
+    if origin_regex and re.fullmatch(origin_regex, origin):
+        return True
+    return False
 
 
 @router.websocket("/ws")

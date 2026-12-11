@@ -6,7 +6,8 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 import os
-from typing import List
+import re
+from typing import List, Optional
 
 from fastapi import Depends, FastAPI, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -83,6 +84,9 @@ def resolve_allowed_origins() -> List[str]:
         "RENDER_EXTERNAL_URL",
         "NEXUSGUARD_BASE_URL",
         "NEXUSGUARD_API_BASE_URL",
+        "MAIN_PORTAL_URL",
+        "EMPLOYEE_PORTAL_URL",
+        "ATTACK_CONSOLE_URL",
     ):
         val = os.getenv(host_env, "").strip().rstrip("/")
         if val:
@@ -90,6 +94,25 @@ def resolve_allowed_origins() -> List[str]:
             if origin not in origins:
                 origins.append(origin)
     return origins
+
+
+def resolve_allowed_origin_regex() -> Optional[str]:
+    """
+    Resolve optional explicit regex for dynamic Vercel preview/production subdomains
+    (e.g. ^https://nexusguard-[a-z0-9-]+\\.vercel\\.app$). Rejects wildcard-equivalent patterns.
+    """
+    raw = os.getenv("CORS_ORIGIN_REGEX", "").strip()
+    if not raw:
+        return None
+    if raw in (".*", "^.*$", "https://.*", "^https://.*$"):
+        logger.warning("Ignoring overly broad CORS_ORIGIN_REGEX pattern.")
+        return None
+    try:
+        re.compile(raw)
+    except re.error as exc:
+        logger.warning("Ignoring invalid CORS_ORIGIN_REGEX: %s", exc)
+        return None
+    return raw
 
 
 @asynccontextmanager
@@ -171,11 +194,14 @@ app.add_middleware(IPContainmentMiddleware)
 
 # 2. CORS configuration (explicit origins so credentialed HttpOnly session cookies work cleanly)
 ALLOWED_ORIGINS = resolve_allowed_origins()
+ALLOWED_ORIGIN_REGEX = resolve_allowed_origin_regex()
 app.state.allowed_origins = ALLOWED_ORIGINS
+app.state.allowed_origin_regex = ALLOWED_ORIGIN_REGEX
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=ALLOWED_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
