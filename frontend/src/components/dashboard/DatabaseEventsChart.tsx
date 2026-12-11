@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   BarChart,
   Bar,
@@ -16,14 +16,16 @@ interface DatabaseEventsChartProps {
   isConnected?: boolean;
 }
 
-export const DatabaseEventsChart: React.FC<DatabaseEventsChartProps> = ({
+export const DatabaseEventsChart: React.FC<DatabaseEventsChartProps> = React.memo(({
   data,
   isConnected = false
 }) => {
   const [isExpanded, setIsExpanded] = useState(false);
 
-  const totalHighCritical = data.reduce((sum, item) => sum + item.high_or_critical, 0);
-  const totalOther = data.reduce((sum, item) => sum + item.other_events, 0);
+  const { totalHighCritical, totalOther } = useMemo(() => ({
+    totalHighCritical: data.reduce((sum, item) => sum + item.high_or_critical, 0),
+    totalOther: data.reduce((sum, item) => sum + item.other_events, 0),
+  }), [data]);
 
   return (
     <section
@@ -157,6 +159,7 @@ export const DatabaseEventsChart: React.FC<DatabaseEventsChartProps> = ({
                         fill="#3b82f6"
                         radius={[4, 4, 0, 0]}
                         maxBarSize={42}
+                        isAnimationActive={false}
                       />
                       <Bar
                         dataKey="high_or_critical"
@@ -164,6 +167,7 @@ export const DatabaseEventsChart: React.FC<DatabaseEventsChartProps> = ({
                         fill="#ef4444"
                         radius={[4, 4, 0, 0]}
                         maxBarSize={42}
+                        isAnimationActive={false}
                       />
                     </BarChart>
                   </ResponsiveContainer>
@@ -175,4 +179,4 @@ export const DatabaseEventsChart: React.FC<DatabaseEventsChartProps> = ({
       </div>
     </section>
   );
-};
+});

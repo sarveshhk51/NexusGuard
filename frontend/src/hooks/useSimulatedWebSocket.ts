@@ -77,6 +77,8 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
   const wsOpenRef = useRef(false);
   const knownEventIdsRef = useRef<Set<string>>(new Set());
   const initialLoadedRef = useRef(false);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const flashTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   onSiteStatusRef.current = onSiteStatusUpdate;
   onEventReceivedRef.current = onEventReceived;
   onSecurityEventRef.current = onSecurityEvent;
@@ -85,9 +87,14 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
 
   const fetchRealEvents = useCallback(async () => {
     if (!enabled) return;
+    fetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
     try {
       const siteParam = siteId ? `&site_id=${siteId}` : '';
-      const response = await apiFetch(`/api/events?page=1&page_size=50${siteParam}`);
+      const response = await apiFetch(`/api/events?page=1&page_size=50${siteParam}`, {
+        signal: controller.signal,
+      });
       if (!response.ok) {
         setIsStale(true);
         setError('Unable to fetch event history from NexusGuard API.');
@@ -115,9 +122,11 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
           onSecurityEventRef.current?.(newlyObserved[0]);
         }
       }
-    } catch {
-      setIsStale(true);
-      setError('NexusGuard API unreachable. Showing last received telemetry.');
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        setIsStale(true);
+        setError('NexusGuard API unreachable. Showing last received telemetry.');
+      }
     }
   }, [enabled, siteId]);
 
@@ -125,16 +134,19 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
     initialLoadedRef.current = false;
     knownEventIdsRef.current.clear();
     fetchRealEvents();
+    return () => {
+      fetchAbortRef.current?.abort();
+    };
   }, [fetchRealEvents]);
 
-  // Low-latency fallback polling only when WebSocket is unavailable
+  // Fallback polling only when WebSocket is unavailable and tab is visible
   useEffect(() => {
     if (!enabled || isPaused) return;
     const pollTimer = setInterval(() => {
-      if (!wsOpenRef.current) {
+      if (!wsOpenRef.current && document.visibilityState === 'visible') {
         fetchRealEvents();
       }
-    }, 2500);
+    }, 5000);
     return () => clearInterval(pollTimer);
   }, [enabled, isPaused, fetchRealEvents]);
 
@@ -224,11 +236,13 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
               onEventReceivedRef.current?.();
               onSecurityEventRef.current?.(incoming);
 
-              setTimeout(() => {
+              const flashTimer = setTimeout(() => {
+                flashTimersRef.current.delete(flashTimer);
                 setEvents(curr =>
                   curr.map(evt => (evt.id === incoming.id ? { ...evt, isNew: false } : evt))
                 );
               }, 2400);
+              flashTimersRef.current.add(flashTimer);
             } else if (parsed.type === 'site_status' && parsed.site) {
               setLastUpdatedAt(new Date().toISOString());
               onSiteStatusRef.current?.(parsed.site);
@@ -314,6 +328,10 @@ export function useSimulatedWebSocket(options: UseLiveTelemetryOptions = {}) {
       isDisposed = true;
       wsOpenRef.current = false;
       clearTimers();
+      for (const ft of flashTimersRef.current) {
+        clearTimeout(ft);
+      }
+      flashTimersRef.current.clear();
       if (ws) {
         ws.onopen = null;
         ws.onmessage = null;

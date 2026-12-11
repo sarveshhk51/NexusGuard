@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -148,16 +148,24 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
     setFocusedTableKey(null);
   }, [schemaViewKind, selectedSite?.id]);
 
+  const schemaAbortRef = useRef<AbortController | null>(null);
+
   const fetchSchema = useCallback(async () => {
     if (!selectedSite) {
+      schemaAbortRef.current?.abort();
       setData(null);
       setError(null);
       return;
     }
+    schemaAbortRef.current?.abort();
+    const controller = new AbortController();
+    schemaAbortRef.current = controller;
     setLoading(true);
     setError(null);
     try {
-      const res = await apiFetch(`/api/sites/${selectedSite.id}/database-schema`);
+      const res = await apiFetch(`/api/sites/${selectedSite.id}/database-schema`, {
+        signal: controller.signal,
+      });
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
         throw new Error(errBody.detail || 'Unable to load website database schema');
@@ -167,15 +175,20 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
       if (payload.site && onSiteUpdated) {
         onSiteUpdated(payload.site);
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to fetch schema snapshot');
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        setError(err instanceof Error ? err.message : 'Unable to fetch schema snapshot');
+      }
     } finally {
-      setLoading(false);
+      if (schemaAbortRef.current === controller) {
+        setLoading(false);
+      }
     }
   }, [selectedSite?.id]);
 
   useEffect(() => {
     fetchSchema();
+    return () => schemaAbortRef.current?.abort();
   }, [fetchSchema, schemaVersion, eventVersion]);
 
   const site = data?.site || selectedSite;
@@ -283,8 +296,8 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
     return list;
   }, [allSchemas, selectedSchema, searchQuery]);
 
-  // Compute table positions and SVG foreign-key curves with open-circle anchor endpoints
-  const layout = useMemo(() => {
+  // Compute pure geometric card layout & SVG FK geometry independently of hover/attack state
+  const geometry = useMemo(() => {
     const count = filteredTables.length;
     const colsPerRow = count <= 2 ? Math.max(1, count) : count <= 6 ? 3 : 4;
     const colHeights = new Array<number>(colsPerRow).fill(CANVAS_PADDING);
@@ -319,17 +332,17 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
       byKey.set(item.key, item);
     }
 
-    const edges: Array<{
+    const baseEdges: Array<{
       id: string;
+      srcKey: string;
+      tgtKey: string;
       fk: SiteSchemaForeignKey;
       startX: number;
       startY: number;
       endX: number;
       endY: number;
       path: string;
-      strokeColor: string;
-      isAttacked: boolean;
-      isFocused: boolean;
+      baseStroke: string;
     }> = [];
 
     const themes = schemaViewKind === 'decoy' ? DECOY_CARD_THEMES : REAL_CARD_THEMES;
@@ -363,23 +376,18 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
         const c2x = srcCenterX <= tgtCenterX ? endX - dx : endX + dx;
         const path = `M ${startX} ${startY} C ${c1x} ${startY}, ${c2x} ${endY}, ${endX} ${endY}`;
 
-        const isAttacked =
-          attacksByTable.has(src.key) || attacksByTable.has(tgt.key);
-        const isFocused =
-          focusedTableKey === src.key || focusedTableKey === tgt.key;
-
         const theme = themes[src.headerThemeIndex % themes.length];
-        edges.push({
+        baseEdges.push({
           id: `${src.key}.${fk.source_column}->${tgt.key}.${fk.target_column}`,
+          srcKey: src.key,
+          tgtKey: tgt.key,
           fk,
           startX,
           startY,
           endX,
           endY,
           path,
-          strokeColor: isAttacked ? '#fb7185' : theme.stroke,
-          isAttacked,
-          isFocused,
+          baseStroke: theme.stroke,
         });
       }
     }
@@ -388,8 +396,28 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
       colsPerRow * CARD_WIDTH + Math.max(0, colsPerRow - 1) * COL_GAP + CANVAS_PADDING * 2;
     const totalHeight = Math.max(340, ...colHeights) + CANVAS_PADDING;
 
-    return { positioned, edges, totalWidth, totalHeight };
-  }, [filteredTables, attacksByTable, focusedTableKey, schemaViewKind]);
+    return { positioned, baseEdges, totalWidth, totalHeight };
+  }, [filteredTables, schemaViewKind]);
+
+  // Fast incremental overlay calculation without relayouting cards
+  const layout = useMemo(() => {
+    const edges = geometry.baseEdges.map((edge) => {
+      const isAttacked = attacksByTable.has(edge.srcKey) || attacksByTable.has(edge.tgtKey);
+      const isFocused = focusedTableKey === edge.srcKey || focusedTableKey === edge.tgtKey;
+      return {
+        ...edge,
+        strokeColor: isAttacked ? '#fb7185' : edge.baseStroke,
+        isAttacked,
+        isFocused,
+      };
+    });
+    return {
+      positioned: geometry.positioned,
+      edges,
+      totalWidth: geometry.totalWidth,
+      totalHeight: geometry.totalHeight,
+    };
+  }, [geometry, attacksByTable, focusedTableKey]);
 
   if (!site) {
     return (
