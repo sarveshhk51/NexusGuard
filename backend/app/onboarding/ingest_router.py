@@ -11,6 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.compat.database import get_db
+from app.core.network_identity import classify_ip_type, resolve_client_ip
+from app.devices.service import DeviceIdentityService
 from app.onboarding.health import compute_site_health
 from app.onboarding.models import IngestionApiKey, MonitoredSite
 from app.onboarding.service import OnboardingService, ingest_rate_limiter
@@ -37,7 +39,7 @@ class WebsiteEventIngestRequest(BaseModel):
     site_domain: Optional[str] = Field(default=None, max_length=255)
     event_type: EventTypeEnum = Field(default=EventTypeEnum.SUSPICIOUS_QUERY)
     severity: SeverityEnum = Field(default=SeverityEnum.MEDIUM)
-    source_ip: str = Field(default="0.0.0.0", min_length=3, max_length=64)
+    source_ip: Optional[str] = Field(default=None, max_length=64)
     http_method: Optional[str] = Field(default=None, max_length=16)
     request_path: Optional[str] = Field(default=None, max_length=512)
     schema_name: Optional[str] = Field(default=None, max_length=128)
@@ -48,8 +50,28 @@ class WebsiteEventIngestRequest(BaseModel):
     detection_reason: str = Field(..., min_length=3, max_length=1000)
     payload_snippet: Optional[str] = Field(default=None, max_length=4000)
     idempotency_key: Optional[str] = Field(default=None, max_length=128)
+    device_id: Optional[str] = Field(default=None, max_length=64)
     timestamp: Optional[datetime] = None
     metadata: Optional[Dict[str, Any]] = None
+
+
+class ExternalDeviceRegisterRequest(BaseModel):
+    site_domain: Optional[str] = Field(default=None, max_length=255)
+    device_id: Optional[str] = Field(default=None, min_length=8, max_length=64)
+    device_name: Optional[str] = Field(default=None, max_length=128)
+    client_ip: Optional[str] = Field(default=None, max_length=64)
+    user_agent: Optional[str] = Field(default=None, max_length=255)
+    registration_source: str = Field(
+        default="browser_installation",
+        pattern="^(browser_installation|endpoint_agent|target_service)$",
+    )
+
+
+class ExternalDeviceHeartbeatRequest(BaseModel):
+    site_domain: Optional[str] = Field(default=None, max_length=255)
+    device_id: str = Field(..., min_length=8, max_length=64)
+    client_ip: Optional[str] = Field(default=None, max_length=64)
+    user_agent: Optional[str] = Field(default=None, max_length=255)
 
 
 # Strict metadata-only Pydantic models (extra="forbid" blocks row data / sample values / credentials)
@@ -184,6 +206,16 @@ async def ingest_heartbeat(
         site.health_status = computed
         db.commit()
         db.refresh(site)
+
+    hb_ip_info = resolve_client_ip(request)
+    DeviceIdentityService(db).record_ip_observation(
+        tenant_id=site.tenant_id,
+        observed_ip=hb_ip_info.observed_ip,
+        ip_type=hb_ip_info.ip_type,
+        target_id=site.id,
+        source_context="site_heartbeat",
+        dedupe_if_unchanged=False,
+    )
 
     await ws_manager.broadcast_json(
         {
@@ -327,11 +359,19 @@ async def ingest_website_event(
         f"{payload.http_method or 'REQUEST'} {payload.request_path or '/'}"
     )
 
-    device_sess_id = payload.device_session_id or (
+    device_sess_id = payload.device_session_id or payload.device_id or (
         str((payload.metadata or {}).get("device_session_id"))
         if (payload.metadata or {}).get("device_session_id")
         else None
     )
+    req_ip_info = resolve_client_ip(request)
+    raw_source_ip = (payload.source_ip or "").strip()
+    if raw_source_ip and classify_ip_type(raw_source_ip) != "unknown":
+        effective_source_ip = raw_source_ip
+        effective_ip_type = classify_ip_type(raw_source_ip)
+    else:
+        effective_source_ip = req_ip_info.observed_ip or "unavailable"
+        effective_ip_type = req_ip_info.ip_type
 
     new_event = SecurityEvent(
         tenant_id=site.tenant_id,
@@ -342,7 +382,7 @@ async def ingest_website_event(
         engine=site.runtime,
         database_name=site.domain,
         username="external_visitor",
-        source_ip=payload.source_ip,
+        source_ip=effective_source_ip,
         query=query_display,
         schema_name=payload.schema_name or "http",
         table_name=payload.table_name or payload.request_path or "/",
@@ -378,6 +418,20 @@ async def ingest_website_event(
     db.commit()
     db.refresh(new_event)
 
+    try:
+        DeviceIdentityService(db).record_ip_observation(
+            tenant_id=site.tenant_id,
+            observed_ip=None if effective_source_ip == "unavailable" else effective_source_ip,
+            ip_type=effective_ip_type,
+            device_id=payload.device_id,
+            target_id=site.id,
+            associated_event_id=new_event.id,
+            source_context="security_event",
+            dedupe_if_unchanged=False,
+        )
+    except Exception:
+        pass
+
     computed_health = compute_site_health(site, db, now=now)
     if computed_health != site.health_status:
         site.health_status = computed_health
@@ -408,3 +462,118 @@ async def ingest_website_event(
         "event": event_dto,
         "health_status": site.health_status,
     }
+
+
+@router.post("/devices/register", summary="Register a visitor browser or endpoint device via external target key")
+async def ingest_register_device(
+    payload: ExternalDeviceRegisterRequest,
+    request: Request,
+    _: None = Depends(_enforce_body_size),
+    auth: Tuple[IngestionApiKey, MonitoredSite] = Depends(authenticate_ingestion_request),
+    db: Session = Depends(get_db),
+):
+    _, site = auth
+    if payload.site_domain and payload.site_domain.strip().lower() != site.domain:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Credential is not authorized for this site.",
+        )
+
+    req_ip_info = resolve_client_ip(request)
+    cleaned_client_ip = (payload.client_ip or "").strip()
+    if cleaned_client_ip and classify_ip_type(cleaned_client_ip) != "unknown":
+        ip_type = classify_ip_type(cleaned_client_ip)
+        effective_ip_info = type(req_ip_info)(
+            observed_ip=cleaned_client_ip,
+            ip_type=ip_type,
+            public_ip=cleaned_client_ip if ip_type == "public" else None,
+            private_ip=cleaned_client_ip if ip_type == "private" else None,
+            proxy_verified=False,
+            source_header="target_observed",
+        )
+    else:
+        effective_ip_info = req_ip_info
+
+    svc = DeviceIdentityService(db)
+    try:
+        device, is_new = svc.register_device(
+            tenant_id=site.tenant_id,
+            ip_info=effective_ip_info,
+            device_id=payload.device_id,
+            target_id=site.id,
+            device_name=payload.device_name,
+            user_agent=payload.user_agent or request.headers.get("user-agent"),
+            registration_source=payload.registration_source,
+            mark_heartbeat=True,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    serialized = svc.serialize_device(device)
+    await ws_manager.broadcast_json(
+        {
+            "type": "device_registered" if is_new else "device_updated",
+            "is_new_device": is_new,
+            "device": serialized,
+        },
+        tenant_id=site.tenant_id,
+        site_id=site.id,
+    )
+    return {"is_new_device": is_new, "device": serialized}
+
+
+@router.post("/devices/heartbeat", summary="Record a device heartbeat and IP update via external target key")
+async def ingest_device_heartbeat(
+    payload: ExternalDeviceHeartbeatRequest,
+    request: Request,
+    _: None = Depends(_enforce_body_size),
+    auth: Tuple[IngestionApiKey, MonitoredSite] = Depends(authenticate_ingestion_request),
+    db: Session = Depends(get_db),
+):
+    _, site = auth
+    if payload.site_domain and payload.site_domain.strip().lower() != site.domain:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Credential is not authorized for this site.",
+        )
+
+    req_ip_info = resolve_client_ip(request)
+    cleaned_client_ip = (payload.client_ip or "").strip()
+    if cleaned_client_ip and classify_ip_type(cleaned_client_ip) != "unknown":
+        ip_type = classify_ip_type(cleaned_client_ip)
+        effective_ip_info = type(req_ip_info)(
+            observed_ip=cleaned_client_ip,
+            ip_type=ip_type,
+            public_ip=cleaned_client_ip if ip_type == "public" else None,
+            private_ip=cleaned_client_ip if ip_type == "private" else None,
+            proxy_verified=False,
+            source_header="target_observed",
+        )
+    else:
+        effective_ip_info = req_ip_info
+
+    svc = DeviceIdentityService(db)
+    try:
+        device, ip_changed = svc.record_heartbeat(
+            tenant_id=site.tenant_id,
+            device_id=payload.device_id,
+            ip_info=effective_ip_info,
+            target_id=site.id,
+            user_agent=payload.user_agent or request.headers.get("user-agent"),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    serialized = svc.serialize_device(device)
+    await ws_manager.broadcast_json(
+        {"type": "device_updated", "ip_changed": ip_changed, "device": serialized},
+        tenant_id=site.tenant_id,
+        site_id=site.id,
+    )
+    return {"status": "ok", "ip_changed": ip_changed, "device": serialized}

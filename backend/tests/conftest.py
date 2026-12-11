@@ -24,6 +24,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.auth.models import AuthBase
 import app.onboarding.models  # noqa: F401
+import app.devices.models  # noqa: F401
 from app.auth.service import AuthService
 from app.schema_intelligence.models import Base as SchemaBase
 from app.deception.models import DecoyDeployment as DeceptionBase

@@ -14,12 +14,13 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.compat.database import get_db
+from app.core.network_identity import classify_ip_type, resolve_client_ip
 from app.defense.models import BlockedIP
 from app.onboarding.ingest_router import authenticate_ingestion_request
 from app.onboarding.models import IngestionApiKey, MonitoredSite
@@ -67,19 +68,26 @@ ALLOWED_SCENARIO_IDS = {item["id"] for item in FIXED_SCENARIO_CATALOG}
 
 class LabConnectRequest(BaseModel):
     target_url: str = Field(..., min_length=3, max_length=512)
-    source_ip: Optional[str] = Field(default="198.51.100.77", max_length=64)
+    source_ip: Optional[str] = Field(default=None, max_length=64)
 
 
 class LabSessionCreateRequest(BaseModel):
     target_url: Optional[str] = Field(default=None, max_length=512)
-    source_ip: Optional[str] = Field(default="198.51.100.77", max_length=64)
+    source_ip: Optional[str] = Field(default=None, max_length=64)
     label: str = Field(default="security-lab-console", max_length=64)
 
 
 class LabScenarioRunRequest(BaseModel):
     target_url: Optional[str] = Field(default=None, max_length=512)
     device_session_id: Optional[str] = Field(default=None, max_length=128)
-    source_ip: Optional[str] = Field(default="198.51.100.77", max_length=64)
+    source_ip: Optional[str] = Field(default=None, max_length=64)
+
+
+def _resolve_lab_source_ip(request: Request, supplied: Optional[str]) -> str:
+    candidate = (supplied or "").strip()
+    if candidate and classify_ip_type(candidate) != "unknown":
+        return candidate
+    return resolve_client_ip(request).observed_ip or "unavailable"
 
 
 def _normalize_target_input(raw_url: str) -> tuple[str, str, Optional[int], bool]:
@@ -271,6 +279,7 @@ def list_lab_targets(
 @router.post("/connect", summary="Connect Attack Console via NexusGuard backend without exposing DB scope or initial data")
 async def lab_connect_target(
     payload: LabConnectRequest,
+    request: Request,
     auth: Tuple[IngestionApiKey, MonitoredSite] = Depends(authenticate_ingestion_request),
     db: Session = Depends(get_db),
 ):
@@ -285,7 +294,7 @@ async def lab_connect_target(
             detail=f"Site '{site.domain}' does not have an active target integration key.",
         )
 
-    source_ip = (payload.source_ip or "198.51.100.77").strip() or "198.51.100.77"
+    source_ip = _resolve_lab_source_ip(request, payload.source_ip)
     block_reason = _assert_not_blocked_in_nexusguard(db, site, source_ip)
     if block_reason:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=block_reason)
@@ -484,12 +493,13 @@ async def lab_connect_target(
 @router.post("/sessions/new", summary="Issue a fresh terminal session through NexusGuard backend")
 async def lab_new_session(
     payload: LabSessionCreateRequest,
+    request: Request,
     auth: Tuple[IngestionApiKey, MonitoredSite] = Depends(authenticate_ingestion_request),
     db: Session = Depends(get_db),
 ):
     _, auth_site = auth
     site = _resolve_target_site(db, auth_site, payload.target_url)
-    source_ip = (payload.source_ip or "198.51.100.77").strip() or "198.51.100.77"
+    source_ip = _resolve_lab_source_ip(request, payload.source_ip)
     block_reason = _assert_not_blocked_in_nexusguard(db, site, source_ip)
     if block_reason:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=block_reason)
@@ -545,6 +555,7 @@ async def lab_new_session(
 async def lab_execute_scenario(
     scenario_id: str,
     payload: LabScenarioRunRequest,
+    request: Request,
     auth: Tuple[IngestionApiKey, MonitoredSite] = Depends(authenticate_ingestion_request),
     db: Session = Depends(get_db),
 ):
@@ -558,7 +569,7 @@ async def lab_execute_scenario(
         raise HTTPException(status_code=409, detail="Target site has no active API key.")
 
     safe_base = resolve_site_target_base_url(site)
-    source_ip = (payload.source_ip or "198.51.100.77").strip() or "198.51.100.77"
+    source_ip = _resolve_lab_source_ip(request, payload.source_ip)
     device_session_id = payload.device_session_id
 
     block_reason = _assert_not_blocked_in_nexusguard(db, site, source_ip, device_session_id)
