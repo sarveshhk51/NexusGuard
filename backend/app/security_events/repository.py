@@ -6,8 +6,8 @@ NexusGuard Person 3 — Database queries, filtering, pagination, and tenant-scop
 from datetime import datetime, timedelta, timezone
 from math import ceil
 from typing import Optional, List, Tuple
-from sqlalchemy.orm import Session
-from sqlalchemy import func, desc
+from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import func, desc, case
 
 from app.security_events.models import (
     SecurityEvent,
@@ -133,37 +133,58 @@ class SecurityEventRepository:
         tenant_id: Optional[int] = None,
         site_id: Optional[int] = None,
     ) -> EventMetricsSummary:
-        """Calculates security metric counts for the SOC dashboard top cards."""
-        def _count(extra_filter=None):
-            q = self.db.query(func.count(SecurityEvent.id))
-            if tenant_id is not None:
-                q = q.filter(SecurityEvent.tenant_id == tenant_id)
-            if site_id is not None:
-                q = q.filter(SecurityEvent.site_id == site_id)
-            if extra_filter is not None:
-                q = q.filter(extra_filter)
-            return q.scalar() or 0
-
-        active_statuses = [EventStatusEnum.NEW.value, EventStatusEnum.INVESTIGATING.value]
-        total = _count()
-        critical = _count(
-            (SecurityEvent.severity == SeverityEnum.CRITICAL.value)
-            & (SecurityEvent.status.in_(active_statuses))
+        """Calculates security metric counts in one SQL conditional-aggregation round-trip."""
+        active_statuses = (EventStatusEnum.NEW.value, EventStatusEnum.INVESTIGATING.value)
+        query = self.db.query(
+            func.count(SecurityEvent.id),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (SecurityEvent.severity == SeverityEnum.CRITICAL.value)
+                            & (SecurityEvent.status.in_(active_statuses)),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((SecurityEvent.severity == SeverityEnum.HIGH.value, 1), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((SecurityEvent.severity == SeverityEnum.MEDIUM.value, 1), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((SecurityEvent.severity == SeverityEnum.LOW.value, 1), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((SecurityEvent.event_type == EventTypeEnum.DECOY_ACCESS.value, 1), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((SecurityEvent.status.in_(active_statuses), 1), else_=0)),
+                0,
+            ),
         )
-        high = _count(SecurityEvent.severity == SeverityEnum.HIGH.value)
-        medium = _count(SecurityEvent.severity == SeverityEnum.MEDIUM.value)
-        low = _count(SecurityEvent.severity == SeverityEnum.LOW.value)
-        decoy_interactions = _count(SecurityEvent.event_type == EventTypeEnum.DECOY_ACCESS.value)
-        active_threats = _count(SecurityEvent.status.in_(active_statuses))
+        if tenant_id is not None:
+            query = query.filter(SecurityEvent.tenant_id == tenant_id)
+        if site_id is not None:
+            query = query.filter(SecurityEvent.site_id == site_id)
 
+        row = query.one()
         return EventMetricsSummary(
-            total_events=total,
-            critical_count=critical,
-            high_count=high,
-            medium_count=medium,
-            low_count=low,
-            decoy_interactions_count=decoy_interactions,
-            active_threats_count=active_threats,
+            total_events=int(row[0] or 0),
+            critical_count=int(row[1] or 0),
+            high_count=int(row[2] or 0),
+            medium_count=int(row[3] or 0),
+            low_count=int(row[4] or 0),
+            decoy_interactions_count=int(row[5] or 0),
+            active_threats_count=int(row[6] or 0),
         )
 
     def aggregate_timeseries(
@@ -173,20 +194,22 @@ class SecurityEventRepository:
         site_id: Optional[int] = None,
         days: int = 7,
     ) -> List[AlertTimeseriesPoint]:
-        """Compute daily alert counts by severity over the last N days from real persisted events."""
+        """Compute daily alert counts over the last N days projecting only timestamp and severity."""
         days = max(1, min(30, days))
         today = datetime.now(timezone.utc).date()
         start_date = today - timedelta(days=days - 1)
         start_dt = datetime.combine(start_date, datetime.min.time(), tzinfo=timezone.utc)
 
-        query = self.db.query(SecurityEvent).filter(SecurityEvent.timestamp >= start_dt)
+        query = self.db.query(SecurityEvent.timestamp, SecurityEvent.severity).filter(
+            SecurityEvent.timestamp >= start_dt
+        )
         if tenant_id is not None:
             query = query.filter(SecurityEvent.tenant_id == tenant_id)
         if site_id is not None:
             query = query.filter(SecurityEvent.site_id == site_id)
-        events = query.all()
+        rows = query.all()
 
-        if not events:
+        if not rows:
             return []
 
         buckets: dict = {}
@@ -194,14 +217,13 @@ class SecurityEventRepository:
             d = start_date + timedelta(days=offset)
             buckets[d.isoformat()] = {"critical": 0, "high": 0, "medium": 0, "low": 0}
 
-        for evt in events:
-            ts = evt.timestamp
+        for ts, sev in rows:
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=timezone.utc)
             key = ts.astimezone(timezone.utc).date().isoformat()
             if key not in buckets:
                 buckets[key] = {"critical": 0, "high": 0, "medium": 0, "low": 0}
-            sev_key = (evt.severity or "low").lower()
+            sev_key = (sev or "low").lower()
             if sev_key in buckets[key]:
                 buckets[key][sev_key] += 1
 
@@ -228,33 +250,43 @@ class SecurityEventRepository:
         tenant_id: Optional[int] = None,
         site_id: Optional[int] = None,
     ) -> List[SourceBreakdownPoint]:
-        """Aggregate persisted events by monitored domain/database source."""
-        query = self.db.query(SecurityEvent)
+        """Aggregate persisted events by monitored domain/database source in SQL."""
+        source_col = func.coalesce(SecurityEvent.database_name, "unknown")
+        high_crit_expr = func.coalesce(
+            func.sum(
+                case(
+                    (
+                        SecurityEvent.severity.in_(
+                            (SeverityEnum.CRITICAL.value, SeverityEnum.HIGH.value)
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        )
+        total_expr = func.count(SecurityEvent.id)
+
+        query = self.db.query(
+            source_col.label("source"),
+            total_expr.label("total"),
+            high_crit_expr.label("high_or_critical"),
+        )
         if tenant_id is not None:
             query = query.filter(SecurityEvent.tenant_id == tenant_id)
         if site_id is not None:
             query = query.filter(SecurityEvent.site_id == site_id)
-        events = query.all()
 
-        groups: dict[str, dict[str, int]] = {}
-        for evt in events:
-            source_label = evt.database_name or "unknown"
-            if source_label not in groups:
-                groups[source_label] = {"total": 0, "high_or_critical": 0, "other": 0}
-            groups[source_label]["total"] += 1
-            if evt.severity in (SeverityEnum.CRITICAL.value, SeverityEnum.HIGH.value):
-                groups[source_label]["high_or_critical"] += 1
-            else:
-                groups[source_label]["other"] += 1
-
+        rows = query.group_by(source_col).order_by(desc(total_expr)).all()
         return [
             SourceBreakdownPoint(
-                source=src,
-                events_count=vals["total"],
-                high_or_critical=vals["high_or_critical"],
-                other_events=vals["other"],
+                source=row.source or "unknown",
+                events_count=int(row.total or 0),
+                high_or_critical=int(row.high_or_critical or 0),
+                other_events=max(0, int(row.total or 0) - int(row.high_or_critical or 0)),
             )
-            for src, vals in sorted(groups.items(), key=lambda kv: kv[1]["total"], reverse=True)
+            for row in rows
         ]
 
     # ==========================================
@@ -286,7 +318,11 @@ class SecurityEventRepository:
         tenant_id: Optional[int] = None,
     ) -> Optional[Alert]:
         """Fetch alert by ID with linked security event, optionally scoped by tenant."""
-        query = self.db.query(Alert).filter(Alert.id == alert_id)
+        query = (
+            self.db.query(Alert)
+            .options(joinedload(Alert.security_event))
+            .filter(Alert.id == alert_id)
+        )
         if tenant_id is not None:
             query = query.filter(Alert.tenant_id == tenant_id)
         return query.first()
@@ -299,20 +335,28 @@ class SecurityEventRepository:
         page_size: int = 20,
         tenant_id: Optional[int] = None,
     ) -> Tuple[List[Alert], int, int]:
-        """List alerts with pagination and filtering."""
-        query = self.db.query(Alert)
+        """List alerts with joined linked SecurityEvent to prevent N+1 frontend fetches."""
+        count_q = self.db.query(func.count(Alert.id))
+        if tenant_id is not None:
+            count_q = count_q.filter(Alert.tenant_id == tenant_id)
+        if severity:
+            count_q = count_q.filter(Alert.severity == severity)
+        if status:
+            count_q = count_q.filter(Alert.status == status)
+        total_count = int(count_q.scalar() or 0)
+
+        page = max(1, page)
+        page_size = max(1, min(100, page_size))
+        total_pages = ceil(total_count / page_size) if total_count > 0 else 1
+        offset = (page - 1) * page_size
+
+        query = self.db.query(Alert).options(joinedload(Alert.security_event))
         if tenant_id is not None:
             query = query.filter(Alert.tenant_id == tenant_id)
         if severity:
             query = query.filter(Alert.severity == severity)
         if status:
             query = query.filter(Alert.status == status)
-
-        total_count = query.count()
-        page = max(1, page)
-        page_size = max(1, min(100, page_size))
-        total_pages = ceil(total_count / page_size) if total_count > 0 else 1
-        offset = (page - 1) * page_size
 
         alerts = (
             query.order_by(desc(Alert.created_at))
