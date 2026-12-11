@@ -7,6 +7,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import threading
@@ -89,16 +90,76 @@ def hash_ingestion_key(plaintext_key: str) -> str:
     return hashlib.sha256((plaintext_key or "").encode("utf-8")).hexdigest()
 
 
+def canonical_hmac_path(raw_path: str) -> str:
+    """Canonicalize request path cleanly across root and Vercel/demo prefixes."""
+    path = urlparse(raw_path or "/").path or "/"
+    for prefix in ("/demo", "/employee", "/api/index"):
+        if path == prefix:
+            path = "/"
+            break
+        if path.startswith(prefix + "/"):
+            path = path[len(prefix):]
+            break
+    if path != "/" and path.endswith("/"):
+        path = path.rstrip("/")
+    return path
+
+
 def sign_authorized_test_request(
     *,
     key_hash: str,
     timestamp: str,
     nonce: str,
     domain: str,
+    method: str = "GET",
+    path: str = "/",
+    body: bytes = b"",
 ) -> str:
-    """Sign server-to-server authorized test requests without storing plaintext API keys."""
-    message = f"{timestamp}.{nonce}.{domain}".encode("utf-8")
+    """Sign server-to-server authorized requests using canonical HMAC-SHA256 v2."""
+    norm_domain = (domain or "").strip().lower()
+    norm_method = (method or "GET").strip().upper()
+    norm_path = canonical_hmac_path(path)
+    body_digest = hashlib.sha256(body or b"").hexdigest()
+    message = (
+        f"{timestamp}.{nonce}.{norm_domain}.{norm_method}.{norm_path}.{body_digest}"
+    ).encode("utf-8")
     return hmac.new(key_hash.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def build_signed_request(
+    *,
+    key_hash: str,
+    domain: str,
+    method: str,
+    url_or_path: str,
+    payload: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, str], bytes]:
+    """Return canonical v2 HMAC headers and deterministic JSON bytes for httpx."""
+    ts = str(int(datetime.now(timezone.utc).timestamp()))
+    nonce = secrets.token_urlsafe(16)
+    body_bytes = (
+        json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        if payload is not None
+        else b""
+    )
+    sig = sign_authorized_test_request(
+        key_hash=key_hash,
+        timestamp=ts,
+        nonce=nonce,
+        domain=domain,
+        method=method,
+        path=url_or_path,
+        body=body_bytes,
+    )
+    headers = {
+        "Content-Type": "application/json",
+        "X-NexusGuard-Test-Timestamp": ts,
+        "X-NexusGuard-Test-Nonce": nonce,
+        "X-NexusGuard-Test-Signature": sig,
+        "X-NexusGuard-Test-Sig-Version": "v2",
+        "X-NexusGuard-Site-Domain": domain,
+    }
+    return headers, body_bytes
 
 
 class OnboardingService:

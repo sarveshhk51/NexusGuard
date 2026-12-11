@@ -18,7 +18,7 @@ from app.defense.models import BlockedIP
 from app.defense.service import DefenseService
 from app.detection.engine import DetectionEngine
 from app.detection.base import RawEvent
-from app.onboarding.service import OnboardingService, sign_authorized_test_request
+from app.onboarding.service import OnboardingService, build_signed_request
 from app.onboarding.verification import resolve_site_target_base_url
 from app.security_events.models import SecurityEvent
 from app.security_events.service import SecurityEventService
@@ -104,25 +104,19 @@ async def unblock_ip(
         if site and active_key and (site.demo_test_base_url or site.url):
             try:
                 safe_base = resolve_site_target_base_url(site)
-                ts = str(int(datetime.now(timezone.utc).timestamp()))
-                nonce = secrets.token_urlsafe(16)
-                sig = sign_authorized_test_request(
+                unblock_payload = {"site_domain": site.domain, "ip_address": ip_address}
+                unblock_headers, unblock_body = build_signed_request(
                     key_hash=active_key.key_hash,
-                    timestamp=ts,
-                    nonce=nonce,
                     domain=site.domain,
+                    method="POST",
+                    url_or_path="/api/nexusguard/containment/unblock",
+                    payload=unblock_payload,
                 )
                 async with httpx.AsyncClient(timeout=4.0, follow_redirects=False) as client:
                     await client.post(
                         f"{safe_base}/api/nexusguard/containment/unblock",
-                        headers={
-                            "Content-Type": "application/json",
-                            "X-NexusGuard-Test-Timestamp": ts,
-                            "X-NexusGuard-Test-Nonce": nonce,
-                            "X-NexusGuard-Test-Signature": sig,
-                            "X-NexusGuard-Site-Domain": site.domain,
-                        },
-                        json={"site_domain": site.domain, "ip_address": ip_address},
+                        headers=unblock_headers,
+                        content=unblock_body,
                     )
             except Exception:
                 pass
@@ -225,46 +219,46 @@ async def contain_threat(
     try:
         safe_base = resolve_site_target_base_url(site)
 
-        def _headers() -> dict:
-            ts = str(int(datetime.now(timezone.utc).timestamp()))
-            nonce = secrets.token_urlsafe(16)
-            sig = sign_authorized_test_request(
-                key_hash=active_key.key_hash,
-                timestamp=ts,
-                nonce=nonce,
-                domain=site.domain,
-            )
-            return {
-                "Content-Type": "application/json",
-                "X-NexusGuard-Test-Timestamp": ts,
-                "X-NexusGuard-Test-Nonce": nonce,
-                "X-NexusGuard-Test-Signature": sig,
-                "X-NexusGuard-Site-Domain": site.domain,
-            }
+        enforce_payload = {
+            "site_domain": site.domain,
+            "source_ip": observed_ip,
+            "device_session_id": device_sess_id,
+            "reason": req.reason,
+        }
+        enforce_headers, enforce_body = build_signed_request(
+            key_hash=active_key.key_hash,
+            domain=site.domain,
+            method="POST",
+            url_or_path="/api/nexusguard/containment/enforce",
+            payload=enforce_payload,
+        )
 
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
             enforce_resp = await client.post(
                 f"{safe_base}/api/nexusguard/containment/enforce",
-                headers=_headers(),
-                json={
-                    "site_domain": site.domain,
-                    "source_ip": observed_ip,
-                    "device_session_id": device_sess_id,
-                    "reason": req.reason,
-                },
+                headers=enforce_headers,
+                content=enforce_body,
             )
             if enforce_resp.status_code == 200:
                 enforce_data = enforce_resp.json()
                 session_revoked = bool(enforce_data.get("session_revoked"))
 
+                verify_payload = {
+                    "site_domain": site.domain,
+                    "source_ip": observed_ip,
+                    "device_session_id": device_sess_id,
+                }
+                verify_headers, verify_body = build_signed_request(
+                    key_hash=active_key.key_hash,
+                    domain=site.domain,
+                    method="POST",
+                    url_or_path="/api/nexusguard/containment/verify",
+                    payload=verify_payload,
+                )
                 verify_resp = await client.post(
                     f"{safe_base}/api/nexusguard/containment/verify",
-                    headers=_headers(),
-                    json={
-                        "site_domain": site.domain,
-                        "source_ip": observed_ip,
-                        "device_session_id": device_sess_id,
-                    },
+                    headers=verify_headers,
+                    content=verify_body,
                 )
                 if verify_resp.status_code == 200:
                     verify_data = verify_resp.json()

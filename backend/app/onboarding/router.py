@@ -18,7 +18,7 @@ from app.compat.database import get_db
 from app.onboarding.service import (
     OnboardingService,
     SUPPORTED_RUNTIMES,
-    sign_authorized_test_request,
+    build_signed_request,
 )
 from app.onboarding.verification import ensure_safe_outbound_url, resolve_site_target_base_url
 from app.websocket.manager import ws_manager
@@ -347,13 +347,13 @@ async def initiate_schema_enumeration_test(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    timestamp = str(int(datetime.now(timezone.utc).timestamp()))
-    nonce = secrets.token_urlsafe(16)
-    signature = sign_authorized_test_request(
+    test_payload = {"site_domain": site.domain, "authorized_by": current_user.email}
+    test_headers, test_body = build_signed_request(
         key_hash=active_key.key_hash,
-        timestamp=timestamp,
-        nonce=nonce,
         domain=site.domain,
+        method="POST",
+        url_or_path="/api/nexusguard/test/schema-enumeration",
+        payload=test_payload,
     )
 
     test_endpoint = f"{safe_base_url}/api/nexusguard/test/schema-enumeration"
@@ -361,14 +361,8 @@ async def initiate_schema_enumeration_test(
         async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as client:
             resp = await client.post(
                 test_endpoint,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-NexusGuard-Test-Timestamp": timestamp,
-                    "X-NexusGuard-Test-Nonce": nonce,
-                    "X-NexusGuard-Test-Signature": signature,
-                    "X-NexusGuard-Site-Domain": site.domain,
-                },
-                json={"site_domain": site.domain, "authorized_by": current_user.email},
+                headers=test_headers,
+                content=test_body,
             )
     except Exception as exc:
         raise HTTPException(
@@ -575,25 +569,19 @@ async def reset_demo_site_attack_data(
     if active_key and (site.demo_test_base_url or site.url or os.getenv("EMPLOYEE_PORTAL_URL")):
         try:
             safe_base = resolve_site_target_base_url(site)
-            ts = str(int(datetime.now(timezone.utc).timestamp()))
-            nonce = secrets.token_urlsafe(16)
-            sig = sign_authorized_test_request(
+            reset_payload = {"site_domain": site.domain}
+            reset_headers, reset_body = build_signed_request(
                 key_hash=active_key.key_hash,
-                timestamp=ts,
-                nonce=nonce,
                 domain=site.domain,
+                method="POST",
+                url_or_path="/api/nexusguard/reset-attack-data",
+                payload=reset_payload,
             )
             async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
                 resp = await client.post(
                     f"{safe_base}/api/nexusguard/reset-attack-data",
-                    headers={
-                        "Content-Type": "application/json",
-                        "X-NexusGuard-Test-Timestamp": ts,
-                        "X-NexusGuard-Test-Nonce": nonce,
-                        "X-NexusGuard-Test-Signature": sig,
-                        "X-NexusGuard-Site-Domain": site.domain,
-                    },
-                    json={"site_domain": site.domain},
+                    headers=reset_headers,
+                    content=reset_body,
                 )
             target_reset = {
                 "attempted": True,
