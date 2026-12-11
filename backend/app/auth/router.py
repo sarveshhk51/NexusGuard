@@ -22,6 +22,7 @@ from app.auth.service import AuthService
 from app.compat.database import get_db
 from app.core.network_identity import resolve_client_ip
 from app.devices.service import DeviceIdentityService
+from app.websocket.manager import ws_manager
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
@@ -43,6 +44,7 @@ class AuthenticatedUserDTO(BaseModel):
 class AuthSessionResponse(BaseModel):
     user: AuthenticatedUserDTO
     expires_at: datetime
+    session_id: Optional[str] = None
     access_token: Optional[str] = None
 
 
@@ -50,6 +52,7 @@ def _build_auth_response(
     db: Session,
     user: User,
     expires_at: datetime,
+    session_id: Optional[str] = None,
     access_token: Optional[str] = None,
 ) -> AuthSessionResponse:
     tenant = db.query(Tenant).filter(Tenant.id == user.tenant_id).first()
@@ -63,6 +66,7 @@ def _build_auth_response(
             tenant_name=tenant.name if tenant else "Default Workspace",
         ),
         expires_at=expires_at,
+        session_id=session_id,
         access_token=access_token,
     )
 
@@ -74,9 +78,9 @@ def _client_ip(request: Request) -> str:
 @router.post(
     "/login",
     response_model=AuthSessionResponse,
-    summary="Authenticate user and start session",
+    summary="Authenticate user and start single active session",
 )
-def login(
+async def login(
     payload: LoginRequest,
     request: Request,
     response: Response,
@@ -97,6 +101,12 @@ def login(
         )
 
     user, raw_token, session = auth_result
+    await ws_manager.close_user_sessions(
+        user.id,
+        keep_session_id=session.id,
+        reason="superseded",
+        detail="Your account was signed in on another device. This session is no longer active.",
+    )
     try:
         DeviceIdentityService(db).record_ip_observation(
             tenant_id=user.tenant_id,
@@ -117,7 +127,13 @@ def login(
         max_age=SESSION_TTL_MINUTES * 60,
         path="/",
     )
-    return _build_auth_response(db, user, session.expires_at, access_token=raw_token)
+    return _build_auth_response(
+        db,
+        user,
+        session.expires_at,
+        session_id=session.id,
+        access_token=raw_token,
+    )
 
 
 @router.post(
@@ -208,6 +224,43 @@ def provision_workspace_user(
     }
 
 
+class WorkspaceUserStatusRequest(BaseModel):
+    is_active: bool
+
+
+@router.patch("/users/{user_id}/status", summary="Enable or disable a workspace user (admin only)")
+async def update_workspace_user_status(
+    user_id: int,
+    payload: WorkspaceUserStatusRequest,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    try:
+        updated = AuthService(db).set_user_active_status(
+            tenant_id=current_user.tenant_id,
+            target_user_id=user_id,
+            is_active=payload.is_active,
+            acting_user_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    if not updated:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+    if not updated.is_active:
+        await ws_manager.close_user_sessions(
+            updated.id,
+            reason="account_disabled",
+            detail="Your account has been disabled by an administrator.",
+        )
+    return {
+        "id": updated.id,
+        "email": updated.email,
+        "full_name": updated.full_name,
+        "role": updated.role,
+        "is_active": bool(updated.is_active),
+    }
+
+
 @router.get(
     "/me",
     response_model=AuthSessionResponse,
@@ -219,4 +272,5 @@ def get_me(
     db: Session = Depends(get_db),
 ):
     expires_at = getattr(request.state, "session_expires_at", None)
-    return _build_auth_response(db, current_user, expires_at)
+    session_id = getattr(request.state, "session_id", None)
+    return _build_auth_response(db, current_user, expires_at, session_id=session_id)

@@ -4,6 +4,7 @@ Authentication, session lifecycle, and controlled user provisioning service.
 
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
+import uuid
 from sqlalchemy.orm import Session
 
 from app.auth.models import Tenant, TenantTarget, User, UserSession
@@ -35,11 +36,16 @@ class AuthService:
         ip_address: Optional[str] = None,
     ) -> Optional[Tuple[User, str, UserSession]]:
         """
-        Verify credentials and issue a new server-backed session.
+        Verify credentials and atomically replace any prior active session so at most
+        ONE active session exists per user at any point in time.
         Always evaluates password hashing even for unknown emails to avoid timing leaks.
         """
         normalized_email = (email or "").strip().lower()
-        user = self.db.query(User).filter(User.email == normalized_email).first()
+        query = self.db.query(User).filter(User.email == normalized_email)
+        bind = self.db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            query = query.with_for_update()
+        user = query.first()
 
         if not user:
             verify_password(password or "", DUMMY_PASSWORD_HASH)
@@ -49,11 +55,28 @@ class AuthService:
             return None
 
         now = datetime.now(timezone.utc)
+        new_session_id = str(uuid.uuid4())
         raw_token = generate_session_token()
         token_hash = hash_session_token(raw_token)
         expires_at = now + timedelta(minutes=SESSION_TTL_MINUTES)
 
+        # Atomically revoke all prior non-revoked sessions for this user BEFORE activating new session
+        prior_sessions = (
+            self.db.query(UserSession)
+            .filter(
+                UserSession.user_id == user.id,
+                UserSession.revoked_at.is_(None),
+            )
+            .all()
+        )
+        for prev in prior_sessions:
+            prev.revoked_at = now
+            prev.revocation_reason = "superseded_by_new_login"
+            prev.superseded_by_session_id = new_session_id
+        self.db.flush()
+
         session = UserSession(
+            id=new_session_id,
             user_id=user.id,
             tenant_id=user.tenant_id,
             token_hash=token_hash,
@@ -63,41 +86,62 @@ class AuthService:
             ip_address=(ip_address or "")[:64] or None,
         )
         user.last_login_at = now
+        user.active_session_id = new_session_id
         self.db.add(session)
         self.db.commit()
         self.db.refresh(user)
         self.db.refresh(session)
         return user, raw_token, session
 
-    def validate_session(self, raw_token: str) -> Optional[Tuple[User, UserSession]]:
-        """Validate an opaque session token against active, unexpired sessions."""
+    def validate_session_detailed(
+        self,
+        raw_token: str,
+    ) -> Tuple[str, Optional[Tuple[User, UserSession]]]:
+        """
+        Validate an opaque session token against single-active-session server state.
+        Returns (status_code, (user, session) | None) where status_code is one of:
+          'ok', 'invalid', 'superseded', 'account_disabled', 'revoked', 'expired'.
+        """
         if not raw_token:
-            return None
+            return "invalid", None
         token_hash = hash_session_token(raw_token)
         session = (
             self.db.query(UserSession)
-            .filter(
-                UserSession.token_hash == token_hash,
-                UserSession.revoked_at.is_(None),
-            )
+            .filter(UserSession.token_hash == token_hash)
             .first()
         )
         if not session:
-            return None
+            return "invalid", None
+
+        if session.revoked_at is not None:
+            if session.revocation_reason == "superseded_by_new_login":
+                return "superseded", None
+            if session.revocation_reason == "account_disabled":
+                return "account_disabled", None
+            return "revoked", None
 
         now = datetime.now(timezone.utc)
         if _as_utc(session.expires_at) <= now:
-            return None
+            return "expired", None
 
-        user = (
-            self.db.query(User)
-            .filter(User.id == session.user_id, User.is_active == True)
-            .first()
-        )
-        if not user:
-            return None
+        user = self.db.query(User).filter(User.id == session.user_id).first()
+        if not user or not user.is_active:
+            return "account_disabled", None
 
-        return user, session
+        # Enforce database single-session pointer invariant
+        if user.active_session_id and user.active_session_id != session.id:
+            session.revoked_at = now
+            session.revocation_reason = "superseded_by_new_login"
+            session.superseded_by_session_id = user.active_session_id
+            self.db.commit()
+            return "superseded", None
+
+        return "ok", (user, session)
+
+    def validate_session(self, raw_token: str) -> Optional[Tuple[User, UserSession]]:
+        """Validate an opaque session token against active, single-session unexpired sessions."""
+        status_code, result = self.validate_session_detailed(raw_token)
+        return result if status_code == "ok" else None
 
     def revoke_session(self, raw_token: str) -> bool:
         """Invalidate an active session on logout."""
@@ -115,9 +159,63 @@ class AuthService:
         if not session:
             return False
 
-        session.revoked_at = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
+        session.revoked_at = now
+        session.revocation_reason = "logout"
+        user = self.db.query(User).filter(User.id == session.user_id).first()
+        if user and user.active_session_id == session.id:
+            user.active_session_id = None
         self.db.commit()
         return True
+
+    def revoke_all_user_sessions(self, user_id: int, reason: str = "account_disabled") -> int:
+        now = datetime.now(timezone.utc)
+        active = (
+            self.db.query(UserSession)
+            .filter(UserSession.user_id == user_id, UserSession.revoked_at.is_(None))
+            .all()
+        )
+        for sess in active:
+            sess.revoked_at = now
+            sess.revocation_reason = reason
+        user = self.db.query(User).filter(User.id == user_id).first()
+        if user:
+            user.active_session_id = None
+        self.db.commit()
+        return len(active)
+
+    def set_user_active_status(
+        self,
+        *,
+        tenant_id: int,
+        target_user_id: int,
+        is_active: bool,
+        acting_user_id: int,
+    ) -> Optional[User]:
+        if target_user_id == acting_user_id and not is_active:
+            raise ValueError("Administrators cannot disable their own active account.")
+        user = (
+            self.db.query(User)
+            .filter(User.id == target_user_id, User.tenant_id == tenant_id)
+            .first()
+        )
+        if not user:
+            return None
+        user.is_active = bool(is_active)
+        if not is_active:
+            now = datetime.now(timezone.utc)
+            active = (
+                self.db.query(UserSession)
+                .filter(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))
+                .all()
+            )
+            for sess in active:
+                sess.revoked_at = now
+                sess.revocation_reason = "account_disabled"
+            user.active_session_id = None
+        self.db.commit()
+        self.db.refresh(user)
+        return user
 
     def get_or_create_tenant(self, slug: str, name: str) -> Tenant:
         normalized_slug = slug.strip().lower()

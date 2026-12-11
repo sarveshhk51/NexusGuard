@@ -51,6 +51,7 @@ class User(AuthBase):
     password_hash = Column(String(255), nullable=False)
     role = Column(String(32), default="admin", nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
+    active_session_id = Column(String(36), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), default=_utc_now, nullable=False)
     last_login_at = Column(DateTime(timezone=True), nullable=True)
 
@@ -78,6 +79,8 @@ class UserSession(AuthBase):
     created_at = Column(DateTime(timezone=True), default=_utc_now, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
+    revocation_reason = Column(String(64), nullable=True)
+    superseded_by_session_id = Column(String(36), nullable=True)
     user_agent = Column(String(255), nullable=True)
     ip_address = Column(String(64), nullable=True)
 

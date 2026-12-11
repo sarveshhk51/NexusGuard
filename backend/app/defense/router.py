@@ -19,6 +19,7 @@ from app.defense.models import BlockedIP
 from app.defense.service import DefenseService
 from app.detection.engine import DetectionEngine
 from app.detection.base import RawEvent
+from app.incidents.service import IncidentService
 from app.onboarding.service import OnboardingService, build_signed_request
 from app.onboarding.verification import resolve_site_target_base_url
 from app.security_events.models import SecurityEvent
@@ -300,6 +301,24 @@ async def contain_threat(
         action="THREAT_CONTAINED_VERIFIED" if verified else "THREAT_CONTAINMENT_PENDING",
         detail=f"ip={observed_ip} device_session={device_sess_id} scope=application_level verified={verified}",
     )
+    if verified:
+        inc_svc = IncidentService(db)
+        active_inc = inc_svc.get_dashboard_incident(site.tenant_id, site.id)
+        if active_inc and active_inc.status in ("Attack Detected", "Investigation", "Confirmed"):
+            updated_inc = inc_svc.transition_incident(
+                incident=active_inc,
+                target_status="Contained",
+                actor=current_user,
+                note=f"Verified containment enforced for IP {observed_ip}.",
+            )
+            await ws_manager.broadcast_json(
+                {
+                    "type": "incident_updated",
+                    "incident": inc_svc.serialize_incident(updated_inc, include_history=True),
+                },
+                tenant_id=current_user.tenant_id,
+                site_id=site.id,
+            )
     db.commit()
 
     await ws_manager.broadcast_json(
@@ -451,6 +470,27 @@ async def simulate_attack(
         result_payload["event_id"] = str(event_model.id)
         if alert_model:
             result_payload["alert_id"] = str(alert_model.id)
+
+        if detected_event.severity.value in ("CRITICAL", "HIGH"):
+            from app.onboarding.models import MonitoredSite
+            sim_site = (
+                db.query(MonitoredSite)
+                .filter(MonitoredSite.id == effective_target_id, MonitoredSite.tenant_id == current_user.tenant_id)
+                .first()
+            )
+            if sim_site:
+                inc_svc = IncidentService(db)
+                inc = inc_svc.record_attack_signal(
+                    site=sim_site,
+                    severity=detected_event.severity.value,
+                    summary=detected_event.detection_reason or "Attack simulation triggered",
+                    actor_email=current_user.email,
+                )
+                await ws_manager.broadcast_json(
+                    {"type": "incident_updated", "incident": inc_svc.serialize_incident(inc)},
+                    tenant_id=current_user.tenant_id,
+                    site_id=sim_site.id,
+                )
 
         defense = DefenseService(db)
         blocked_record = defense.block_ip(
