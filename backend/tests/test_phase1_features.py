@@ -431,13 +431,19 @@ def test_authorized_demo_test_ws_delivery_and_attack_highlight_lifecycle(client,
         async def __aexit__(self, *args):
             return False
 
-        async def post(self, url, headers=None, json=None):
+        async def post(self, url, headers=None, json=None, content=b""):
             captured_headers.update(headers or {})
-            # Verify NexusGuard signed the outbound request with SHA256(api_key) without exposing plaintext key
-            msg = f"{headers['X-NexusGuard-Test-Timestamp']}.{headers['X-NexusGuard-Test-Nonce']}.{json['site_domain']}".encode(
-                "utf-8"
-            )
+            import json as _json
+            body_bytes = content if content else (_json.dumps(json, separators=(",", ":"), sort_keys=True).encode("utf-8") if json is not None else b"")
+            payload_obj = _json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+            body_hash = hashlib.sha256(body_bytes).hexdigest()
+            # Verify NexusGuard signed canonical v2 request with SHA256(api_key) without exposing plaintext key
+            msg = (
+                f"{headers['X-NexusGuard-Test-Timestamp']}.{headers['X-NexusGuard-Test-Nonce']}."
+                f"{payload_obj['site_domain']}.POST./api/nexusguard/test/schema-enumeration.{body_hash}"
+            ).encode("utf-8")
             expected_sig = hmac.new(key_hash.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+            assert headers.get("X-NexusGuard-Test-Sig-Version") == "v2"
             assert hmac.compare_digest(headers["X-NexusGuard-Test-Signature"], expected_sig)
             assert api_key not in str(headers)
             return _SuccessResponse()

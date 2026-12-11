@@ -23,7 +23,7 @@ from app.compat.database import get_db
 from app.defense.models import BlockedIP
 from app.onboarding.ingest_router import authenticate_ingestion_request
 from app.onboarding.models import IngestionApiKey, MonitoredSite
-from app.onboarding.service import OnboardingService, sign_authorized_test_request
+from app.onboarding.service import OnboardingService, build_signed_request
 from app.onboarding.verification import (
     LOCAL_HOSTS,
     resolve_site_target_base_url,
@@ -179,22 +179,21 @@ def _assert_not_blocked_in_nexusguard(
     return None
 
 
-def _signed_headers_for_site(site: MonitoredSite, key_hash: str) -> Dict[str, str]:
-    ts = str(int(datetime.now(timezone.utc).timestamp()))
-    nonce = secrets.token_urlsafe(16)
-    sig = sign_authorized_test_request(
+def _signed_headers_for_site(
+    site: MonitoredSite,
+    key_hash: str,
+    *,
+    method: str = "GET",
+    path: str = "/",
+    payload: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, str], bytes]:
+    return build_signed_request(
         key_hash=key_hash,
-        timestamp=ts,
-        nonce=nonce,
         domain=site.domain,
+        method=method,
+        url_or_path=path,
+        payload=payload,
     )
-    return {
-        "Content-Type": "application/json",
-        "X-NexusGuard-Test-Timestamp": ts,
-        "X-NexusGuard-Test-Nonce": nonce,
-        "X-NexusGuard-Test-Signature": sig,
-        "X-NexusGuard-Site-Domain": site.domain,
-    }
 
 
 def _sanitize_decoy_only_response(raw_body: Dict[str, Any], scenario_id: str) -> Dict[str, Any]:
@@ -296,7 +295,12 @@ async def lab_connect_target(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    headers = _signed_headers_for_site(site, active_key.key_hash)
+    headers, _ = _signed_headers_for_site(
+        site,
+        active_key.key_hash,
+        method="GET",
+        path="/api/nexusguard/capabilities",
+    )
 
     health_info: Dict[str, Any] = {"reachable": False}
     capabilities_data: Dict[str, Any] = {}
@@ -382,14 +386,22 @@ async def lab_connect_target(
                     headers={"X-NexusGuard-Attachment-State": "integration_unsupported"},
                 )
 
+            sess_payload = {
+                "site_domain": site.domain,
+                "source_ip": source_ip,
+                "label": "external-attacker",
+            }
+            sess_headers, sess_body = _signed_headers_for_site(
+                site,
+                active_key.key_hash,
+                method="POST",
+                path="/api/nexusguard/lab-session",
+                payload=sess_payload,
+            )
             sess_resp = await client.post(
                 f"{safe_base}/api/nexusguard/lab-session",
-                headers=_signed_headers_for_site(site, active_key.key_hash),
-                json={
-                    "site_domain": site.domain,
-                    "source_ip": source_ip,
-                    "label": "external-attacker",
-                },
+                headers=sess_headers,
+                content=sess_body,
             )
             if sess_resp.status_code == 403:
                 err_detail = (sess_resp.json() if sess_resp.content else {}).get("detail") or "Target refused connection: IP blocked."
@@ -487,17 +499,24 @@ async def lab_new_session(
         raise HTTPException(status_code=409, detail="Target site has no active API key.")
 
     safe_base = resolve_site_target_base_url(site)
-    headers = _signed_headers_for_site(site, active_key.key_hash)
+    sess_payload = {
+        "site_domain": site.domain,
+        "source_ip": source_ip,
+        "label": payload.label or "external-attacker",
+    }
+    headers, sess_body = _signed_headers_for_site(
+        site,
+        active_key.key_hash,
+        method="POST",
+        path="/api/nexusguard/lab-session",
+        payload=sess_payload,
+    )
     try:
         async with httpx.AsyncClient(timeout=4.0, follow_redirects=False) as client:
             resp = await client.post(
                 f"{safe_base}/api/nexusguard/lab-session",
                 headers=headers,
-                json={
-                    "site_domain": site.domain,
-                    "source_ip": source_ip,
-                    "label": payload.label or "external-attacker",
-                },
+                content=sess_body,
             )
         if resp.status_code == 403:
             err_detail = (resp.json() if resp.content else {}).get("detail") or "Access blocked by target defense."
@@ -564,15 +583,23 @@ async def lab_execute_scenario(
 
     if not device_session_id:
         try:
+            sess_payload = {
+                "site_domain": site.domain,
+                "source_ip": source_ip,
+                "label": "external-attacker",
+            }
+            sess_headers, sess_body = _signed_headers_for_site(
+                site,
+                active_key.key_hash,
+                method="POST",
+                path="/api/nexusguard/lab-session",
+                payload=sess_payload,
+            )
             async with httpx.AsyncClient(timeout=4.0, follow_redirects=False) as client:
                 s_resp = await client.post(
                     f"{safe_base}/api/nexusguard/lab-session",
-                    headers=_signed_headers_for_site(site, active_key.key_hash),
-                    json={
-                        "site_domain": site.domain,
-                        "source_ip": source_ip,
-                        "label": "external-attacker",
-                    },
+                    headers=sess_headers,
+                    content=sess_body,
                 )
             if s_resp.status_code == 403:
                 err_detail = (s_resp.json() if s_resp.content else {}).get("detail") or "Access blocked."
@@ -597,18 +624,26 @@ async def lab_execute_scenario(
             raise HTTPException(status_code=503, detail=f"Target unavailable: {exc}")
 
     try:
+        exec_payload = {
+            "scenario_id": scenario_id,
+            "site_domain": site.domain,
+            "device_session_id": device_session_id,
+            "source_ip": source_ip,
+            "authorized_by": "external-attacker-console",
+            "decoy_only": True,
+        }
+        exec_headers, exec_body = _signed_headers_for_site(
+            site,
+            active_key.key_hash,
+            method="POST",
+            path="/api/nexusguard/scenarios/execute",
+            payload=exec_payload,
+        )
         async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as client:
             resp = await client.post(
                 f"{safe_base}/api/nexusguard/scenarios/execute",
-                headers=_signed_headers_for_site(site, active_key.key_hash),
-                json={
-                    "scenario_id": scenario_id,
-                    "site_domain": site.domain,
-                    "device_session_id": device_session_id,
-                    "source_ip": source_ip,
-                    "authorized_by": "external-attacker-console",
-                    "decoy_only": True,
-                },
+                headers=exec_headers,
+                content=exec_body,
             )
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Target unavailable: {exc}")
