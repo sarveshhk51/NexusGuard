@@ -444,3 +444,19 @@ def test_vercel_api_index_rewrite_restores_portal_root_and_api_paths(tmp_path, m
 
         # Nonexistent routes must still return genuine 404
         assert client.get("/api/index?__ng_path=/nonexistent-route").status_code == 404
+
+
+def test_placeholder_credentials_and_tokens_rejected(monkeypatch):
+    monkeypatch.setenv("NEXUSGUARD_API_KEY", "<YOUR_NG_LIVE_KEY_FROM_SOC_ONBOARDING>")
+    monkeypatch.setenv("NEXUSGUARD_INGEST_URL", "https://nexusguard-1.onrender.com")
+    monkeypatch.setenv("NEXUSGUARD_SITE_DOMAIN", "<your-employee-portal.vercel.app>")
+    monkeypatch.setenv("NEXUSGUARD_VERIFICATION_TOKEN", "<YOUR_VERIFICATION_TOKEN_FROM_SOC_ONBOARDING>")
+
+    client_obj = portal_app_mod.EmployeePortalNexusGuardClient()
+    assert client_obj.api_key == ""
+    assert client_obj.site_domain == ""
+    assert client_obj.is_configured() is False
+
+    with TestClient(portal_app_mod.app) as client:
+        assert client.get("/.well-known/nexusguard-verification.txt").status_code == 404
+        assert client.get("/health").json()["nexusguard_configured"] is False
