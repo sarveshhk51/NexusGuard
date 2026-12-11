@@ -379,3 +379,17 @@ def test_attack_console_forwards_attachment_states_on_401_and_422(monkeypatch):
         st_res = client.get("/api/console/target-status")
         assert st_res.status_code == 200
         assert len(st_res.json()["registered_targets"]) == 1
+
+        # Verify dynamic IP observation and zero static 198.51.100.77 fallback
+        assert st_res.json()["source_ip"] is None
+        assert st_res.json()["ip_type"] == "unknown"
+        st_with_ip = client.get(
+            "/api/console/target-status",
+            headers={"X-Forwarded-For": "8.8.8.8"},
+        )
+        assert st_with_ip.status_code == 200
+        assert st_with_ip.json()["source_ip"] == "8.8.8.8"
+        assert st_with_ip.json()["ip_type"] == "public"
+        html = client.get("/").text
+        assert "198.51.100.77" not in html
+        assert "blackshell_device_id" in html
