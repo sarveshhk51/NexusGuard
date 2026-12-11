@@ -1,5 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { ArrowRight, RefreshCw } from 'lucide-react';
+import { MonitoredSite } from '../../types/soc';
 import { apiFetch } from '../../utils/apiConfig';
 
 interface SchemaMapping {
@@ -10,35 +11,64 @@ interface SchemaMapping {
   tripSensitivity: string;
 }
 
-export const SchemaIntelligenceView: React.FC = () => {
+export const SchemaIntelligenceView: React.FC<{ selectedSite?: MonitoredSite | null }> = ({
+  selectedSite = null,
+}) => {
   const [mappings, setMappings] = useState<SchemaMapping[]>([]);
   const [loading, setLoading] = useState(true);
   const [snapshotInfo, setSnapshotInfo] = useState<string>('');
 
-  const fetchSchemaIntelligence = async () => {
+  const fetchSchemaIntelligence = useCallback(async () => {
     setLoading(true);
     try {
-      // Reflect schema from target DB (auto-trigger reflection if none exists)
-      let schemaRes = await apiFetch('/api/targets/1/schema');
-      if (schemaRes.status === 404) {
-        await apiFetch('/api/targets/1/reflect', { method: 'POST' });
-        schemaRes = await apiFetch('/api/targets/1/schema');
+      let tables: any[] = [];
+      let sourceLabel = 'target database';
+
+      if (selectedSite?.id) {
+        const siteRes = await apiFetch(`/api/sites/${selectedSite.id}/database-schema`);
+        if (siteRes.ok) {
+          const siteData = await siteRes.json();
+          const realGroups = siteData?.real_snapshot?.schemas || [];
+          for (const grp of realGroups) {
+            for (const tbl of grp.tables || []) {
+              tables.push({
+                name: tbl.table_name || tbl.name,
+                schemaName: grp.schema_name || 'public',
+                columns: tbl.columns || [],
+              });
+            }
+          }
+          sourceLabel = `${selectedSite.name} (${selectedSite.domain})`;
+        }
       }
-      if (!schemaRes.ok) throw new Error('Schema reflection failed');
-      const schemaData = await schemaRes.json();
 
-      const tables = schemaData.tables || [];
-      setSnapshotInfo(`${tables.length} tables reflected from target database`);
+      if (tables.length === 0) {
+        const targetId = selectedSite?.id ?? 1;
+        let schemaRes = await apiFetch(`/api/targets/${targetId}/schema`);
+        if (schemaRes.status === 404) {
+          await apiFetch(`/api/targets/${targetId}/reflect`, { method: 'POST' });
+          schemaRes = await apiFetch(`/api/targets/${targetId}/schema`);
+        }
+        if (schemaRes.ok) {
+          const schemaData = await schemaRes.json();
+          tables = schemaData.tables || [];
+        }
+      }
 
-      // Build schema intelligence mappings from reflected tables
+      if (tables.length === 0) {
+        throw new Error('No schema snapshot available');
+      }
+
+      setSnapshotInfo(`${tables.length} tables reflected from ${sourceLabel}`);
+
       const built: SchemaMapping[] = tables.map((tbl: any) => {
         const tableName = tbl.name || tbl;
+        const schemaPrefix = tbl.schemaName || 'public';
         const columns = (tbl.columns || []).map((c: any) => c.name || c);
 
-        // Determine deception strategy based on table name
         let strategy = 'Synthetic Shadow Table with Canary Columns';
         let trip = 'MEDIUM Alert on exploratory querying';
-        const lower = tableName.toLowerCase();
+        const lower = String(tableName).toLowerCase();
 
         if (lower.includes('customer') || lower.includes('user')) {
           strategy = 'Canary PII Shadow Table with Watermarked Fields';
@@ -46,7 +76,7 @@ export const SchemaIntelligenceView: React.FC = () => {
         } else if (lower.includes('order') || lower.includes('payment') || lower.includes('transaction')) {
           strategy = 'Honey Token Financial Ledger Trap';
           trip = 'HIGH Alert on aggregate or export queries';
-        } else if (lower.includes('employee') || lower.includes('admin')) {
+        } else if (lower.includes('employee') || lower.includes('admin') || lower.includes('payroll') || lower.includes('salar')) {
           strategy = 'Honey Administrator Account Trap';
           trip = 'CRITICAL Alert on privilege modification';
         } else if (lower.includes('product') || lower.includes('item')) {
@@ -55,7 +85,7 @@ export const SchemaIntelligenceView: React.FC = () => {
         }
 
         return {
-          prodTable: `public.${tableName}`,
+          prodTable: `${schemaPrefix}.${tableName}`,
           decoyTable: `nexusguard_decoy.${tableName}`,
           columns: columns.length > 0 ? columns : ['id', 'data_canary'],
           strategy,
@@ -70,11 +100,11 @@ export const SchemaIntelligenceView: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  };
+  }, [selectedSite?.id, selectedSite?.name, selectedSite?.domain]);
 
   useEffect(() => {
     fetchSchemaIntelligence();
-  }, []);
+  }, [fetchSchemaIntelligence]);
 
   return (
     <div className="space-y-4">

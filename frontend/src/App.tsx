@@ -369,7 +369,7 @@ const AuthenticatedAppShell: React.FC = () => {
           />
         );
       case 'schema-intelligence':
-        return <SchemaIntelligenceView />;
+        return <SchemaIntelligenceView selectedSite={selectedSite} />;
       case 'deception':
         return (
           <DeceptionView
