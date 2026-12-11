@@ -19,10 +19,24 @@ services:
         value: "3.12.8"
       - key: ENVIRONMENT
         value: production
+      - key: RENDER_SERVICE_ID
+        value: srv-dce2fonavr4c738lsb40
+      - key: NEXUSGUARD_BASE_URL
+        value: https://nexusguard-1.onrender.com
+      - key: NEXUSGUARD_API_BASE_URL
+        value: https://nexusguard-1.onrender.com
+      - key: RENDER_NETWORK_CIDRS
+        value: "74.220.52.0/24,74.220.60.0/24"
       - key: LOG_LEVEL
         value: INFO
       - key: ENABLE_API_DOCS
         value: "false"
+      - key: DB_POOL_SIZE
+        value: "5"
+      - key: DB_MAX_OVERFLOW
+        value: "5"
+      - key: DB_SSL_MODE
+        value: require
       - key: ALLOW_LOCAL_HTTP_ONBOARDING
         value: "false"
       - key: AUTH_COOKIE_SECURE

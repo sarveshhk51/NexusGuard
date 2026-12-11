@@ -61,11 +61,17 @@ See [`backend/.env.example`](backend/.env.example) for the complete template:
 | Variable | Description | Example / Notes |
 |---|---|---|
 | `ENVIRONMENT` | Enables strict production defaults | `production` |
+| `RENDER_SERVICE_ID` | Official Render Web Service identifier | `srv-dce2fonavr4c738lsb40` |
+| `NEXUSGUARD_BASE_URL` | Production application base URL (HTTPS) | `https://nexusguard-1.onrender.com` |
+| `NEXUSGUARD_API_BASE_URL` | Production API base URL (HTTPS) | `https://nexusguard-1.onrender.com` |
+| `HEALTH_CHECK_PATH` | Health probe path appended to API base URL | `/health` |
+| `RENDER_NETWORK_CIDRS` | Shared Render Singapore outbound (egress) IPv4 CIDR ranges validated via `ipaddress` | `74.220.52.0/24,74.220.60.0/24` |
+| `RENDER_API_KEY` | Optional Render REST API token for admin `/api/system/infrastructure?verify_render=true` | Set securely in Render env only (never commit or expose in frontends) |
 | `LOG_LEVEL` | Application log verbosity | `INFO` |
-| `ENABLE_API_DOCS` | Expose Swagger/ReDoc in prod (`false` recommended) | `false` |
-| `METADATA_DATABASE_URL` | Render PostgreSQL Internal/External connection URL (`DATABASE_URL` / `METADATA_DB_URL` also accepted; normalized to `postgresql+psycopg://`) | `fromDatabase` (placeholder hostnames rejected; no SQLite fallback in prod) |
+| `ENABLE_API_DOCS` | Expose Swagger/ReDoc/`openapi.json` in prod (`false` recommended) | `false` |
+| `METADATA_DATABASE_URL` | Supabase IPv4 Supavisor Session Pooler URL (`DATABASE_URL` / `METADATA_DB_URL` also accepted; normalized to `postgresql+psycopg://`) | `postgresql+psycopg://nexusguard_app.<REF>:<PW>@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres?sslmode=require` |
 | `DB_SSL_MODE` | PostgreSQL TLS requirement | `require` |
-| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | SQLAlchemy pool tuning | `10` / `20` |
+| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | SQLAlchemy pool tuning (bounded for Supabase session pooler) | `5` / `5` |
 | `AUTH_SESSION_SECRET` | Server secret for HMAC-SHA256 session token hashing | 64+ char random value (`generateValue: true` on Render) |
 | `AUTH_COOKIE_NAME` | Session cookie name | `nexusguard_session` |
 | `AUTH_SESSION_TTL_MINUTES` | Session timeout in minutes | `480` |
@@ -103,14 +109,15 @@ Continuous heartbeat-staleness (`Offline` / `Degraded`) evaluation and expired-s
 - **Output Directory**: `dist`
 - **SPA Routing**: Handled by [`frontend/vercel.json`](frontend/vercel.json) (`/(.*) -> /index.html` so nested route refreshes work cleanly).
 - **Environment Variables** ([`frontend/.env.example`](frontend/.env.example)):
-  - `VITE_API_BASE_URL` = `https://your-nexusguard-backend.onrender.com`
-  - `VITE_WS_BASE_URL` *(optional)* = `wss://your-nexusguard-backend.onrender.com/ws` (auto-derived from `VITE_API_BASE_URL` when omitted)
+  - `VITE_API_BASE_URL` = `https://nexusguard-1.onrender.com`
+  - `VITE_WS_BASE_URL` *(optional)* = `wss://nexusguard-1.onrender.com/ws` (auto-derived from `VITE_API_BASE_URL` when omitted)
 
 ### Portal 2: Employee Portal (`employee-portal` → `employee-portal/`)
 - **Framework Preset**: `FastAPI` / `Other` (uses [`employee-portal/vercel.json`](employee-portal/vercel.json) + `api/index.py`)
 - **Environment Variables** ([`employee-portal/.env.example`](employee-portal/.env.example)):
   - `ENVIRONMENT` = `production`
-  - `NEXUSGUARD_INGEST_URL` = `https://your-nexusguard-backend.onrender.com`
+  - `NEXUSGUARD_INGEST_URL` = `https://nexusguard-1.onrender.com`
+  - `NEXUSGUARD_API_BASE_URL` = `https://nexusguard-1.onrender.com`
   - `NEXUSGUARD_API_KEY` = `<api-key-generated-during-onboarding>`
   - `NEXUSGUARD_SITE_DOMAIN` = `your-employee-portal.vercel.app` (or custom domain)
   - `NEXUSGUARD_VERIFICATION_TOKEN` *(optional)* = Verification token for `/.well-known/nexusguard-verification.txt`
@@ -120,17 +127,21 @@ Continuous heartbeat-staleness (`Offline` / `Degraded`) evaluation and expired-s
 - **Framework Preset**: `FastAPI` / `Other` (uses [`attack-console/vercel.json`](attack-console/vercel.json) + `api/index.py`)
 - **Environment Variables** ([`attack-console/.env.example`](attack-console/.env.example)):
   - `ENVIRONMENT` = `production`
-  - `NEXUSGUARD_BACKEND_URL` = `https://your-nexusguard-backend.onrender.com`
+  - `NEXUSGUARD_BACKEND_URL` = `https://nexusguard-1.onrender.com`
+  - `NEXUSGUARD_API_BASE_URL` = `https://nexusguard-1.onrender.com`
   - `NEXUSGUARD_API_KEY` = `<same-site-api-key>`
   - `TARGET_PORTAL_URL` = `https://your-employee-portal.vercel.app`
   - `TARGET_SITE_DOMAIN` = `your-employee-portal.vercel.app`
 
 ---
 
-## 6. Database Configuration & Persistence
+## 6. Database & Render Outbound Network Configuration
 
-- **Metadata Storage (Single Source of Truth)**: Render Managed PostgreSQL shared between **NexusGuard Web Service** and **NexusGuard Monitor Worker**. Stores tenants, users (3-tier RBAC: `admin`, `analyst`, `viewer`), sessions, monitored sites, API key hashes, events, alerts, blocked IPs, schema snapshots, and audit logs.
-- **Target Database Adapters (`POSTGRES_TARGET_URL` / `MYSQL_TARGET_URL`)**: Configured via server-side environment variables only; SQLAlchemy enforces `pool_pre_ping=True`, configurable pool sizing, and `DB_SSL_MODE=require`. Target database ports should remain firewalled to allowlist only Render's outbound IPs rather than public `0.0.0.0/0` access.
+- **Metadata Storage (Single Source of Truth)**: External hosted **Supabase PostgreSQL 17** (`ap-southeast-1`) connected via IPv4 Supavisor Session Pooler (`:5432`, `sslmode=require`), shared between **NexusGuard Web Service (`srv-dce2fonavr4c738lsb40`)** and **NexusGuard Monitor Worker**. Stores tenants, users (3-tier RBAC: `admin`, `analyst`, `viewer`), sessions, monitored sites, API key hashes, events, alerts, blocked IPs, schema snapshots, and audit logs.
+- **Render Outbound Egress CIDRs (`74.220.52.0/24`, `74.220.60.0/24`)**: These are Render's shared regional outbound (egress) IPv4 pools for Singapore services.
+  - **What they are for**: Outgoing requests initiated by Render (`srv-dce2fonavr4c738lsb40`) toward Supabase or external customer sites/webhooks. Once your Supabase organization is on a **Pro plan+** with Network Restrictions enabled, allowlist these two CIDRs under **Supabase Dashboard → Database Settings → Network Restrictions** (remembering they are shared across Render Singapore tenants). On Supabase Free plan, Network Restrictions are unavailable; access is protected by strong `nexusguard_app` credentials, TLS (`sslmode=require`), and locked-down Supabase RLS.
+  - **What NOT to do**: Do not bind Uvicorn to these CIDRs (`uvicorn` must bind `0.0.0.0:$PORT`), do not use them as public hostnames, and do not block inbound users outside these CIDRs.
+- **Target Database Adapters (`POSTGRES_TARGET_URL` / `MYSQL_TARGET_URL`)**: Configured via server-side environment variables only; SQLAlchemy enforces `pool_pre_ping=True`, configurable pool sizing, and `DB_SSL_MODE=require`.
 - **Migrations**: Run `python -m app.compat.migrate` cleanly via Render's `preDeployCommand`; column migrations on PostgreSQL use `ADD COLUMN IF NOT EXISTS` for multi-worker concurrency safety.
 
 ---
