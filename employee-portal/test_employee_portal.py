@@ -459,4 +459,36 @@ def test_placeholder_credentials_and_tokens_rejected(monkeypatch):
 
     with TestClient(portal_app_mod.app) as client:
         assert client.get("/.well-known/nexusguard-verification.txt").status_code == 404
-        assert client.get("/health").json()["nexusguard_configured"] is False
+        health = client.get("/health").json()
+        assert health["nexusguard_configured"] is False
+        assert health["integration_version"] == "2.0.0"
+
+        cap_unconfigured = client.get("/api/nexusguard/capabilities")
+        assert cap_unconfigured.status_code == 401
+        assert cap_unconfigured.headers.get("X-NexusGuard-Auth-Code") == "INTEGRATION_NOT_CONFIGURED"
+
+        # Now configure valid quoted URL/key values to verify normalization + domain-mismatch + signature errors
+        monkeypatch.setenv("NEXUSGUARD_API_KEY", '"ng_live_cap_check_secret_9876"')
+        monkeypatch.setenv("NEXUSGUARD_SITE_DOMAIN", "https://nexus-guard-emp.vercel.app/")
+        assert portal_app_mod.portal_state.ng_client.site_domain == "nexus-guard-emp.vercel.app"
+
+        missing_hdr = client.get("/api/nexusguard/capabilities")
+        assert missing_hdr.status_code == 401
+        assert missing_hdr.headers.get("X-NexusGuard-Auth-Code") == "MISSING_AUTH_HEADERS"
+
+        wrong_domain = client.get(
+            "/api/nexusguard/capabilities",
+            headers=_sign("ng_live_cap_check_secret_9876", "wrong-domain.vercel.app", "nonce-wrong-domain"),
+        )
+        assert wrong_domain.status_code == 401
+        assert wrong_domain.headers.get("X-NexusGuard-Auth-Code") == "SITE_DOMAIN_MISMATCH"
+
+        valid_cap = client.get(
+            "/api/nexusguard/capabilities",
+            headers=_sign("ng_live_cap_check_secret_9876", "nexus-guard-emp.vercel.app", "nonce-valid-cap"),
+        )
+        assert valid_cap.status_code == 200
+        cap_json = valid_cap.json()
+        assert cap_json["ready"] is True
+        assert cap_json["integration_version"] == "2.0.0"
+        assert cap_json["os_shell_access"] is False

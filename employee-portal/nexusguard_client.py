@@ -8,7 +8,8 @@ import asyncio
 import hashlib
 import hmac
 import os
-from typing import Any, Coroutine, Dict, Optional
+from typing import Any, Coroutine, Dict, Optional, Tuple
+from urllib.parse import urlparse
 import uuid
 import httpx
 
@@ -64,7 +65,7 @@ class EmployeePortalNexusGuardClient:
 
     @property
     def api_key(self) -> str:
-        val = os.getenv("NEXUSGUARD_API_KEY", "").strip()
+        val = os.getenv("NEXUSGUARD_API_KEY", "").strip().strip('"').strip("'")
         if _is_placeholder(val) or not val.startswith("ng_live_"):
             return ""
         return val
@@ -84,10 +85,13 @@ class EmployeePortalNexusGuardClient:
 
     @property
     def site_domain(self) -> str:
-        val = os.getenv("NEXUSGUARD_SITE_DOMAIN", "").strip()
+        val = os.getenv("NEXUSGUARD_SITE_DOMAIN", "").strip().strip('"').strip("'")
         if _is_placeholder(val):
             return ""
-        return val
+        if "://" in val:
+            parsed = urlparse(val)
+            return (parsed.hostname or "").strip().lower()
+        return val.split("/")[0].split(":")[0].strip().lower()
 
     def is_configured(self) -> bool:
         return bool(self.api_key and self.ingest_url)
@@ -102,6 +106,64 @@ class EmployeePortalNexusGuardClient:
             secrets_list.append(lab_secret)
         return secrets_list
 
+    def verify_signed_request_detailed(
+        self,
+        *,
+        timestamp: str,
+        nonce: str,
+        signature: str,
+        domain: str,
+    ) -> Tuple[bool, str, str]:
+        """Verify HMAC-SHA256 signature and return (ok, error_code, detail_message)."""
+        signing_secrets = self._signing_secrets()
+        if not signing_secrets:
+            return (
+                False,
+                "INTEGRATION_NOT_CONFIGURED",
+                "Target integration credential (NEXUSGUARD_API_KEY) is not configured on this portal.",
+            )
+        if not timestamp or not nonce or not signature:
+            return (
+                False,
+                "MISSING_AUTH_HEADERS",
+                "Missing X-NexusGuard-Test-* integration authentication headers.",
+            )
+        try:
+            ts_int = int(timestamp)
+        except ValueError:
+            return (
+                False,
+                "INVALID_TIMESTAMP",
+                "Invalid signed request timestamp.",
+            )
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        if abs(now_ts - ts_int) > 120:
+            return (
+                False,
+                "EXPIRED_TIMESTAMP",
+                "Signed request timestamp expired.",
+            )
+        normalized_domain = (domain or "").strip().lower()
+        if "://" in normalized_domain:
+            normalized_domain = (urlparse(normalized_domain).hostname or "").strip().lower()
+        if self.site_domain and normalized_domain and normalized_domain != self.site_domain:
+            return (
+                False,
+                "SITE_DOMAIN_MISMATCH",
+                "Target site domain header does not match configured NEXUSGUARD_SITE_DOMAIN.",
+            )
+
+        msg = f"{timestamp}.{nonce}.{domain}".encode("utf-8")
+        for secret in signing_secrets:
+            expected = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+            if hmac.compare_digest(expected, signature):
+                return (True, "OK", "Authenticated")
+        return (
+            False,
+            "INVALID_SIGNATURE",
+            "Invalid or expired signed request.",
+        )
+
     def verify_signed_request(
         self,
         *,
@@ -111,25 +173,13 @@ class EmployeePortalNexusGuardClient:
         domain: str,
     ) -> bool:
         """Verify HMAC-SHA256 signature from NexusGuard backend or authorized Attack Console."""
-        signing_secrets = self._signing_secrets()
-        if not signing_secrets or not timestamp or not nonce or not signature:
-            return False
-        try:
-            ts_int = int(timestamp)
-        except ValueError:
-            return False
-        now_ts = int(datetime.now(timezone.utc).timestamp())
-        if abs(now_ts - ts_int) > 120:
-            return False
-        if self.site_domain and domain and domain.strip().lower() != self.site_domain.lower():
-            return False
-
-        msg = f"{timestamp}.{nonce}.{domain}".encode("utf-8")
-        for secret in signing_secrets:
-            expected = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
-            if hmac.compare_digest(expected, signature):
-                return True
-        return False
+        ok, _, _ = self.verify_signed_request_detailed(
+            timestamp=timestamp,
+            nonce=nonce,
+            signature=signature,
+            domain=domain,
+        )
+        return ok
 
     async def send_heartbeat(self, runtime_status: str = "ok") -> Dict[str, Any]:
         if not self.is_configured():
