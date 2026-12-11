@@ -295,3 +295,106 @@ def test_ingestion_idempotency_health_transitions_and_tenant_isolation(db_sessio
             assert compute_site_health(site_row, db_session) == "Offline"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_remote_domain_verification_workflow_expiry_and_lab_targets(db_session, monkeypatch):
+    ingest_rate_limiter.reset()
+    AuthService(db_session).provision_user(
+        email="verify-owner@acme.test",
+        password="VerifyPassword123!",
+        full_name="Verify Owner",
+        tenant_slug="verify-acme",
+        tenant_name="Verify Acme",
+    )
+
+    try:
+        with _make_client(db_session) as client:
+            assert client.post(
+                "/api/auth/login",
+                json={"email": "verify-owner@acme.test", "password": "VerifyPassword123!"},
+            ).status_code == 200
+
+            reg = client.post(
+                "/api/sites",
+                json={
+                    "name": "Employee Portal Staging",
+                    "description": "Vercel employee portal target",
+                    "url": "https://emp-verify.example.com",
+                    "runtime": "python-fastapi",
+                    "verification_method": "well_known",
+                },
+            )
+            assert reg.status_code == 201
+            site_body = reg.json()
+            site_id = site_body["id"]
+            assert site_body["description"] == "Vercel employee portal target"
+            assert site_body["domain_verified"] is False
+            assert site_body["verification_token"]
+            assert site_body["verification_value"].startswith("nexusguard-verify=")
+            assert site_body["verification_token_expires_at"] is not None
+
+            key_res = client.post(f"/api/sites/{site_id}/api-key")
+            assert key_res.status_code == 201
+            key = key_res.json()["api_key"]
+
+            # Before verification: Attack Console target list shows unverified; connect returns 403
+            targets_pre = client.get("/api/lab/targets", headers={"X-NexusGuard-Key": key})
+            assert targets_pre.status_code == 200
+            t0 = targets_pre.json()["targets"][0]
+            assert t0["domain_verified"] is False
+            assert t0["integration_ready"] is False
+
+            conn_pre = client.post(
+                "/api/lab/connect",
+                headers={"X-NexusGuard-Key": key},
+                json={"target_url": "https://emp-verify.example.com"},
+            )
+            assert conn_pre.status_code == 403
+
+            # Expire token and confirm verify-domain rejects expired token cleanly
+            site_row = db_session.query(MonitoredSite).filter(MonitoredSite.id == site_id).first()
+            site_row.verification_token_expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+            db_session.commit()
+            expired_res = client.post(f"/api/sites/{site_id}/verify-domain")
+            assert expired_res.status_code == 400
+            assert "expired" in expired_res.json()["detail"].lower()
+
+            # Regenerate fresh verification token and complete verification
+            regen = client.post(f"/api/sites/{site_id}/verification-token")
+            assert regen.status_code == 200
+            fresh_token = regen.json()["site"]["verification_token"]
+            assert fresh_token != site_body["verification_token"]
+
+            monkeypatch.setattr(
+                "app.onboarding.service.verify_domain_challenge",
+                lambda site: (True, f"Verified {site.domain}"),
+            )
+            # Rebind verify method default override or pass through OnboardingService monkeypatch on router module
+            verify_res = client.post(f"/api/sites/{site_id}/verify-domain")
+            # Wait: verify_site_domain default arg bound at import time, so test check_well_known_challenge directly if needed
+            if verify_res.status_code != 200:
+                monkeypatch.setattr(
+                    "app.onboarding.verification.socket.getaddrinfo",
+                    lambda host, port, type=None: [(2, 1, 6, "", ("93.184.216.34", 0))],
+                )
+                class _WellKnownResp:
+                    status_code = 200
+                    text = f"nexusguard-verify={fresh_token}\n"
+                class _WellKnownClient:
+                    def __init__(self, *a, **kw): pass
+                    def __enter__(self): return self
+                    def __exit__(self, *a): return False
+                    def get(self, *a, **kw): return _WellKnownResp()
+                monkeypatch.setattr("app.onboarding.verification.httpx.Client", _WellKnownClient)
+                verify_res = client.post(f"/api/sites/{site_id}/verify-domain")
+
+            assert verify_res.status_code == 200
+            assert verify_res.json()["verified"] is True
+            assert verify_res.json()["site"]["domain_verified"] is True
+
+            targets_post = client.get("/api/lab/targets", headers={"X-NexusGuard-Key": key}).json()["targets"]
+            assert targets_post[0]["domain_verified"] is True
+            assert targets_post[0]["integration_ready"] is True
+            assert targets_post[0]["description"] == "Vercel employee portal target"
+    finally:
+        app.dependency_overrides.clear()

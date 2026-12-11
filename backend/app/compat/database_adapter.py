@@ -432,6 +432,8 @@ def _ensure_schema_migrations(eng: Engine) -> None:
         "is_attack_test_block": f"BOOLEAN NOT NULL DEFAULT {bool_false}",
     }
     site_extra_columns = {
+        "description": "VARCHAR(512)",
+        "verification_token_expires_at": dt_type,
         "schema_scan_authorized": f"BOOLEAN NOT NULL DEFAULT {bool_false}",
         "schema_scan_authorized_at": dt_type,
         "schema_scan_interval_seconds": "INTEGER NOT NULL DEFAULT 300",
