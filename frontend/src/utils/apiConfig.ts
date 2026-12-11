@@ -120,10 +120,18 @@ export function invalidateApiCache(prefix?: string): void {
   }
 }
 
-export function notifySessionExpired(): void {
+export const SUPERSEDED_SESSION_MESSAGE =
+  'Your account was signed in on another device. This session is no longer active.';
+
+export interface SessionExpiredDetail {
+  reason?: 'superseded' | 'account_disabled' | 'expired';
+  message?: string;
+}
+
+export function notifySessionExpired(detail?: SessionExpiredDetail): void {
   clearSessionToken();
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
+    window.dispatchEvent(new CustomEvent<SessionExpiredDetail>(SESSION_EXPIRED_EVENT, { detail }));
   }
 }
 
@@ -249,7 +257,31 @@ export async function apiFetch(endpoint: string, init: ApiFetchOptions = {}): Pr
       endpoint.startsWith('/api/auth/logout');
 
     if (response.status === 401 && !isAuthCheck) {
-      notifySessionExpired();
+      let reason: SessionExpiredDetail['reason'] = 'expired';
+      let message = 'Your session has expired. Sign in again to continue.';
+      const statusHdr = (response.headers.get('X-NexusGuard-Session-Status') || '').toLowerCase();
+      if (statusHdr === 'superseded') {
+        reason = 'superseded';
+        message = SUPERSEDED_SESSION_MESSAGE;
+      } else if (statusHdr === 'account_disabled') {
+        reason = 'account_disabled';
+        message = 'Your account has been disabled by an administrator.';
+      } else {
+        try {
+          const cloneBody = await response.clone().json();
+          const detailText = typeof cloneBody?.detail === 'string' ? cloneBody.detail : '';
+          if (detailText.toLowerCase().includes('another device')) {
+            reason = 'superseded';
+            message = SUPERSEDED_SESSION_MESSAGE;
+          } else if (detailText.toLowerCase().includes('disabled')) {
+            reason = 'account_disabled';
+            message = detailText;
+          }
+        } catch {
+          // ignore non-JSON 401 body
+        }
+      }
+      notifySessionExpired({ reason, message });
     }
 
     return response;

@@ -1,4 +1,4 @@
-import { MonitoredSite, SeverityLevel, SiteHealthStatus } from '../types/soc';
+import { MonitoredSite, SeverityLevel, SiteHealthStatus, TargetConnectionStatus } from '../types/soc';
 
 export function getSeverityClasses(severity: SeverityLevel): {
   badge: string;
@@ -63,16 +63,41 @@ export function formatRelativeTime(isoString: string): string {
 
 export interface HeartbeatEvaluation {
   effectiveHealth: SiteHealthStatus;
+  connectionStatus: TargetConnectionStatus;
   ageSeconds: number | null;
   ageLabel: string;
   isStaleHeartbeat: boolean;
   isExpired: boolean;
 }
 
-export function evaluateHeartbeatState(site: MonitoredSite | null): HeartbeatEvaluation {
+export function evaluateHeartbeatState(
+  site: MonitoredSite | null,
+  options?: { isLoading?: boolean; apiOnline?: boolean }
+): HeartbeatEvaluation {
+  if (options?.isLoading) {
+    return {
+      effectiveHealth: 'Initializing',
+      connectionStatus: 'Initializing',
+      ageSeconds: null,
+      ageLabel: 'Checking...',
+      isStaleHeartbeat: false,
+      isExpired: false,
+    };
+  }
+  if (options?.apiOnline === false) {
+    return {
+      effectiveHealth: site?.health_status || 'Not connected',
+      connectionStatus: 'Unknown',
+      ageSeconds: null,
+      ageLabel: site?.last_heartbeat_at ? formatRelativeTime(site.last_heartbeat_at) : 'Unavailable',
+      isStaleHeartbeat: false,
+      isExpired: false,
+    };
+  }
   if (!site || !site.last_heartbeat_at) {
     return {
       effectiveHealth: site?.health_status || 'Not connected',
+      connectionStatus: site ? 'Initializing' : 'Unknown',
       ageSeconds: null,
       ageLabel: 'Never',
       isStaleHeartbeat: false,
@@ -85,6 +110,13 @@ export function evaluateHeartbeatState(site: MonitoredSite | null): HeartbeatEva
   const isExpired = ageSeconds !== null && ageSeconds > interval * 3;
   const isDelayed = ageSeconds !== null && ageSeconds > interval * 1.5;
 
+  let connectionStatus: TargetConnectionStatus = 'Online';
+  if (isExpired) {
+    connectionStatus = 'Offline';
+  } else if (isDelayed || site.health_status === 'Degraded') {
+    connectionStatus = 'Degraded';
+  }
+
   let effectiveHealth: SiteHealthStatus = site.health_status;
   if (site.incident_confirmed) {
     effectiveHealth = 'Incident confirmed';
@@ -96,6 +128,7 @@ export function evaluateHeartbeatState(site: MonitoredSite | null): HeartbeatEva
 
   return {
     effectiveHealth,
+    connectionStatus,
     ageSeconds,
     ageLabel: formatRelativeTime(site.last_heartbeat_at),
     isStaleHeartbeat: isExpired || isDelayed,

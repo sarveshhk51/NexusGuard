@@ -12,7 +12,7 @@ import {
   ChevronDown,
   ChevronUp,
 } from 'lucide-react';
-import { MonitoredSite } from '../../types/soc';
+import { ActiveIncidentSummary, MonitoredSite } from '../../types/soc';
 import { WsConnectionStatus } from '../../hooks/useSimulatedWebSocket';
 import { useAuth } from '../../context/AuthContext';
 import { apiFetchCachedJson } from '../../utils/apiConfig';
@@ -74,6 +74,7 @@ export const MonitoringView: React.FC<MonitoringViewProps> = ({
   const [identity, setIdentity] = useState<ClientIdentityInfo | null>(propIdentity);
   const [devices, setDevices] = useState<RegisteredDeviceItem[]>([]);
   const [observations, setObservations] = useState<IPObservationItem[]>([]);
+  const [incidents, setIncidents] = useState<ActiveIncidentSummary[]>([]);
   const [expandedDeviceId, setExpandedDeviceId] = useState<string | null>(null);
   const [activityMap, setActivityMap] = useState<Record<string, DeviceActivityResponse>>({});
   const [busyDeviceId, setBusyDeviceId] = useState<string | null>(null);
@@ -88,18 +89,25 @@ export const MonitoringView: React.FC<MonitoringViewProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const [hData, mData, idData, devList, obsList] = await Promise.all([
+      const [hData, mData, idData, devList, obsList, incData] = await Promise.all([
         apiFetchCachedJson<any>('/api/health', { ttlMs: 8000, forceRefresh: force }),
         apiFetchCachedJson<any>('/api/events/metrics', { ttlMs: 8000, forceRefresh: force }),
         fetchClientIdentity(),
         fetchRegisteredDevices({}),
         fetchIpObservations({ limit: 30 }),
+        apiFetchCachedJson<{ incidents?: ActiveIncidentSummary[] }>('/api/incidents?limit=20', {
+          ttlMs: 8000,
+          forceRefresh: force,
+        }),
       ]);
       setHealth(hData);
       if (mData) setMetrics(mData);
       if (idData) setIdentity(idData);
       setDevices(devList);
       setObservations(obsList);
+      if (incData && Array.isArray(incData.incidents)) {
+        setIncidents(incData.incidents);
+      }
     } catch {
       setError('Unable to reach NexusGuard API.');
       setHealth(null);
@@ -556,6 +564,73 @@ export const MonitoringView: React.FC<MonitoringViewProps> = ({
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+      </div>
+
+      {/* Incident State History & Audit Trail */}
+      <div className="bg-soc-surface rounded-xl p-4 border border-soc-border space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-slate-100">
+            Incident State History &amp; Control Audit ({incidents.length})
+          </h3>
+          <span className="text-[11px] text-slate-400">
+            Historical resolved, safe, and controlled incidents preserve disabled controls
+          </span>
+        </div>
+
+        {incidents.length === 0 ? (
+          <div className="py-5 text-center text-xs text-slate-400 border border-dashed border-soc-border rounded-lg">
+            No security incidents recorded
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {incidents.map((inc) => (
+              <div
+                key={inc.id || inc.detected_at || inc.status}
+                className="p-3 rounded-lg bg-slate-950/60 border border-soc-border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono font-semibold text-slate-100">{inc.status}</span>
+                    {inc.severity && (
+                      <span className="px-1.5 py-0.5 rounded bg-red-950/60 border border-red-800/70 text-[10px] font-mono text-red-200">
+                        {inc.severity}
+                      </span>
+                    )}
+                    <span className="text-slate-400 font-mono text-[11px]">
+                      Detected: {inc.detected_at ? formatTimestamp(inc.detected_at) : '—'}
+                    </span>
+                  </div>
+                  <div className="text-slate-300">{inc.summary || 'Security event cluster'}</div>
+                  <div className="text-[11px] text-slate-400 font-mono">
+                    {inc.confirmed_by_email
+                      ? `Confirmed by ${inc.confirmed_by_email} (${inc.confirmed_at ? formatTimestamp(inc.confirmed_at) : '—'})`
+                      : 'Not confirmed'}
+                    {inc.resolved_by_email
+                      ? ` · Resolved by ${inc.resolved_by_email} (${inc.resolved_at ? formatTimestamp(inc.resolved_at) : '—'})`
+                      : ''}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={!inc.controls?.enable_confirm_incident}
+                    className="px-2.5 py-1 rounded border border-slate-700 bg-slate-900 text-slate-300 text-[11px] disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    Confirm Incident
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!inc.controls?.enable_check_integration}
+                    className="px-2.5 py-1 rounded border border-slate-700 bg-slate-900 text-slate-300 text-[11px] disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    Check Integration Setup
+                  </button>
+                </div>
+              </div>
+            ))}
           </div>
         )}
       </div>

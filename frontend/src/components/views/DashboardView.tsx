@@ -32,6 +32,8 @@ interface DashboardViewProps {
   sourceBreakdownData: SourceBreakdownPoint[];
   sites: MonitoredSite[];
   selectedSite: MonitoredSite | null;
+  sitesLoading?: boolean;
+  apiOnline?: boolean;
   events: SecurityEvent[];
   isPaused: boolean;
   connectionStatus: WsConnectionStatus;
@@ -50,6 +52,8 @@ interface DashboardViewProps {
   onSiteCreated: (site: MonitoredSite) => void;
   onSiteDeleted?: (siteId: number) => void;
   onToggleIncident: (confirmed: boolean) => void;
+  onTransitionIncident?: (incidentId: string, targetStatus: string, note?: string) => Promise<void>;
+  onRunDiagnostic?: (siteId: number) => Promise<any>;
   onMarkHealthy?: () => void;
   markingHealthy?: boolean;
   activeBlockedCount?: number;
@@ -63,6 +67,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   sourceBreakdownData,
   sites,
   selectedSite,
+  sitesLoading = false,
+  apiOnline = true,
   events,
   isPaused,
   connectionStatus,
@@ -81,6 +87,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onSiteCreated,
   onSiteDeleted,
   onToggleIncident,
+  onTransitionIncident,
+  onRunDiagnostic,
   onMarkHealthy,
   markingHealthy = false,
   activeBlockedCount = 0,
@@ -92,6 +100,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const isSiteConnected =
     selectedSite !== null &&
+    !sitesLoading &&
     selectedSite.health_status !== 'Not connected' &&
     selectedSite.onboarding_state === 'connected';
 
@@ -101,7 +110,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   }, [isSiteConnected, selectedSite?.id]);
 
-  const shouldShowOnboarding = !isSiteConnected || showSetupWizard;
+  const shouldShowOnboarding = !sitesLoading && (!isSiteConnected || showSetupWizard);
 
   const handleOpenOnboarding = () => {
     setShowSetupWizard(true);
@@ -116,11 +125,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         metrics={metrics}
         sites={sites}
         selectedSite={selectedSite}
+        sitesLoading={sitesLoading}
+        apiOnline={apiOnline}
         onSelectSite={onSelectSite}
         onReviewCriticalAlerts={() => onSelectMetric('critical-alerts')}
         onOpenOnboarding={handleOpenOnboarding}
         onInspectTargets={() => onNavigateTab('targets')}
         onToggleIncident={onToggleIncident}
+        onTransitionIncident={onTransitionIncident}
+        onRunDiagnostic={onRunDiagnostic}
         onMarkHealthy={onMarkHealthy}
         markingHealthy={markingHealthy}
         activeBlockedCount={activeBlockedCount}
