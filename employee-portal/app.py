@@ -10,10 +10,12 @@ decoy database routing, and authenticated scenario/containment endpoints.
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import ipaddress
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode
+import uuid
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -92,13 +94,81 @@ PROTECTED_PORTAL_DATA_PATHS = frozenset({
 })
 
 
+def _parse_ip_clean(raw: Optional[str]) -> Optional[ipaddress._BaseAddress]:
+    if not raw:
+        return None
+    candidate = raw.strip().strip('"').strip("'")
+    if not candidate or candidate.lower() in ("unknown", "unavailable"):
+        return None
+    if candidate.startswith("[") and "]" in candidate:
+        candidate = candidate[1:candidate.index("]")]
+    elif candidate.count(":") == 1 and "." in candidate:
+        candidate = candidate.split(":", 1)[0]
+    if "%" in candidate:
+        candidate = candidate.split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(candidate)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+            return ip_obj.ipv4_mapped
+        return ip_obj
+    except ValueError:
+        return None
+
+
+def _classify_ip_type(ip_obj: Optional[ipaddress._BaseAddress]) -> str:
+    if ip_obj is None:
+        return "unknown"
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return "private"
+    return "public"
+
+
+def _resolve_portal_client_ip(request: Request) -> Tuple[Optional[str], str]:
+    peer_raw = request.client.host if (request.client and request.client.host) else None
+    peer_ip = _parse_ip_clean(peer_raw)
+    trusted_proxy = (
+        peer_raw == "testclient"
+        or os.getenv("VERCEL", "").strip().lower() in ("1", "true", "yes")
+        or os.getenv("RENDER", "").strip().lower() in ("1", "true", "yes")
+        or (peer_ip is not None and (peer_ip.is_private or peer_ip.is_loopback))
+    )
+    if trusted_proxy:
+        for hdr in ("cf-connecting-ip", "true-client-ip", "x-vercel-forwarded-for", "x-real-ip"):
+            parsed = _parse_ip_clean(request.headers.get(hdr))
+            if parsed is not None:
+                return str(parsed), _classify_ip_type(parsed)
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            valid = [p for p in (_parse_ip_clean(seg) for seg in xff.split(",")) if p is not None]
+            if valid:
+                for p in reversed(valid):
+                    if _classify_ip_type(p) == "public":
+                        return str(p), "public"
+                return str(valid[0]), _classify_ip_type(valid[0])
+    if peer_ip is not None:
+        return str(peer_ip), _classify_ip_type(peer_ip)
+    return None, "unknown"
+
+
+def _sanitize_device_id(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    try:
+        return str(uuid.UUID(raw.strip()))
+    except ValueError:
+        return None
+
+
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    if request.client and request.client.host:
-        return request.client.host
-    return "127.0.0.1"
+    observed_ip, _ = _resolve_portal_client_ip(request)
+    return observed_ip or "unavailable"
 
 
 async def _verify_hmac_headers(request: Request, target_domain: Optional[str] = None) -> None:
@@ -247,6 +317,7 @@ async def nexusguard_security_middleware(request: Request, call_next):
     req_path = (request.url.path or "/").lower()
     raw_request_path = request.url.path or "/"
     client_ip = _client_ip(request)
+    device_id = _sanitize_device_id(request.headers.get("x-device-id"))
     user_agent = (request.headers.get("user-agent") or "")[:250] or None
     is_decoy_probe = req_path in DEFAULT_DECOY_PROBE_PATHS
 
@@ -260,6 +331,7 @@ async def nexusguard_security_middleware(request: Request, call_next):
                 request_path=raw_request_path,
                 status_code=404,
                 detection_reason=f"Server-side decoy route probe detected on {req_path}",
+                device_id=device_id,
                 metadata={"user_agent": user_agent} if user_agent else None,
             )
         )
@@ -285,6 +357,7 @@ async def nexusguard_security_middleware(request: Request, call_next):
                     request_path=raw_request_path,
                     status_code=response.status_code,
                     detection_reason=f"Unauthorized HTTP {response.status_code} access attempt on {req_path}",
+                    device_id=device_id,
                     metadata={"user_agent": user_agent} if user_agent else None,
                 )
             )
@@ -304,6 +377,7 @@ async def nexusguard_security_middleware(request: Request, call_next):
                         request_path=raw_request_path,
                         status_code=401,
                         detection_reason=f"Repeated login brute-force attempt detected from {client_ip}",
+                        device_id=device_id,
                         metadata={"user_agent": user_agent} if user_agent else None,
                     )
                 )
@@ -356,6 +430,12 @@ app.add_middleware(_PrefixNormalizerMiddleware)
 class LoginRequest(BaseModel):
     email: str
     password: str
+    device_id: Optional[str] = None
+
+
+class DeviceHeartbeatRequest(BaseModel):
+    device_id: str
+    device_name: Optional[str] = None
 
 
 class LabSessionRequest(BaseModel):
@@ -455,21 +535,34 @@ def _assert_ip_not_blocked(ip: str) -> None:
 
 
 @app.post("/api/portal/login")
-def portal_login(payload: LoginRequest, request: Request, response: Response):
+async def portal_login(payload: LoginRequest, request: Request, response: Response):
     _ensure_databases_initialized()
-    ip = _client_ip(request)
-    _assert_ip_not_blocked(ip)
+    observed_ip, ip_type = _resolve_portal_client_ip(request)
+    if observed_ip:
+        _assert_ip_not_blocked(observed_ip)
     user = authenticate_portal_user(payload.email, payload.password, state_path=AUTH_STATE_DB_PATH)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid email or password.")
 
+    device_id = _sanitize_device_id(payload.device_id or request.headers.get("x-device-id"))
     sess = create_portal_session(
         user_email=user["email"],
         role=user["role"],
-        source_ip=ip,
+        source_ip=observed_ip or "unavailable",
         is_lab_session=False,
         state_path=AUTH_STATE_DB_PATH,
     )
+    if device_id and portal_state.ng_client.is_configured():
+        await _dispatch_telemetry(
+            portal_state.ng_client.register_device(
+                device_id=device_id,
+                observed_ip=observed_ip,
+                user_agent=request.headers.get("user-agent"),
+                device_name=f"Employee Portal ({user['email']})",
+                registration_source="employee_portal",
+            )
+        )
+
     is_https = (
         request.url.scheme == "https"
         or request.headers.get("x-forwarded-proto") == "https"
@@ -487,6 +580,9 @@ def portal_login(payload: LoginRequest, request: Request, response: Response):
     return {
         "user": user,
         "device_session_id": sess["device_session_id"],
+        "device_id": device_id,
+        "observed_ip": observed_ip,
+        "ip_type": ip_type,
     }
 
 
@@ -511,10 +607,44 @@ def portal_logout(request: Request, response: Response):
 @app.get("/api/portal/me")
 def portal_me(request: Request):
     sess = _require_portal_session(request)
+    observed_ip, ip_type = _resolve_portal_client_ip(request)
+    device_id = _sanitize_device_id(request.headers.get("x-device-id"))
     return {
         "email": sess["user_email"],
         "role": sess["role"],
         "device_session_id": sess["device_session_id"],
+        "device_id": device_id,
+        "observed_ip": observed_ip,
+        "ip_type": ip_type,
+    }
+
+
+@app.post("/api/portal/device-heartbeat")
+async def portal_device_heartbeat(payload: DeviceHeartbeatRequest, request: Request):
+    sess = _require_portal_session(request)
+    device_id = _sanitize_device_id(payload.device_id or request.headers.get("x-device-id"))
+    if not device_id:
+        raise HTTPException(status_code=422, detail="Valid UUID device_id is required.")
+    observed_ip, ip_type = _resolve_portal_client_ip(request)
+    forwarded = False
+    if portal_state.ng_client.is_configured():
+        await _dispatch_telemetry(
+            portal_state.ng_client.send_device_heartbeat(
+                device_id=device_id,
+                observed_ip=observed_ip,
+                user_agent=request.headers.get("user-agent"),
+                device_name=payload.device_name or f"Employee Portal ({sess['user_email']})",
+                registration_source="employee_portal",
+            )
+        )
+        forwarded = True
+    return {
+        "status": "ok",
+        "device_id": device_id,
+        "observed_ip": observed_ip,
+        "ip_type": ip_type,
+        "heartbeat_forwarded": forwarded,
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
     }
 
 
@@ -1030,6 +1160,7 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
     </div>
     <div id="sessionControls" class="hidden">
       <span id="viewerBadge" class="badge"></span>
+      <span id="clientIdentityBadge" class="badge" style="margin-left:6px;background:#eef2ff;color:#1e40af;"></span>
       <button type="button" class="secondary" onclick="signOut()">Sign out</button>
     </div>
   </header>
@@ -1100,6 +1231,61 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
       return m ? m[0] : '';
     })();
 
+    let heartbeatTimer = null;
+
+    function ensureDeviceId() {
+      const key = 'ng_emp_device_id';
+      try {
+        const existing = window.localStorage.getItem(key);
+        if (existing && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(existing)) {
+          return existing;
+        }
+      } catch (_) {}
+      let generated = '';
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        generated = window.crypto.randomUUID();
+      } else if (window.crypto && window.crypto.getRandomValues) {
+        const b = new Uint8Array(16);
+        window.crypto.getRandomValues(b);
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        const h = Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+        generated = `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+      }
+      if (generated) {
+        try { window.localStorage.setItem(key, generated); } catch (_) {}
+      }
+      return generated || null;
+    }
+
+    async function sendDeviceHeartbeat() {
+      const devId = ensureDeviceId();
+      if (!devId) return;
+      try {
+        const res = await fetch(`${PORTAL_BASE}/api/portal/device-heartbeat`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Device-Id': devId,
+          },
+          body: JSON.stringify({ device_id: devId }),
+        });
+        if (res.ok) {
+          const hb = await res.json().catch(() => null);
+          if (hb) renderIdentityBadge(hb.observed_ip, hb.ip_type, devId);
+        }
+      } catch (_) {}
+    }
+
+    function renderIdentityBadge(ip, ipType, devId) {
+      const el = document.getElementById('clientIdentityBadge');
+      if (!el) return;
+      const ipLabel = ip ? `${ip}${ipType && ipType !== 'unknown' ? ' (' + ipType + ')' : ''}` : 'IP unavailable';
+      const shortDev = devId ? devId.slice(0, 8) + '...' : 'Device unavailable';
+      el.title = `Browser Installation UUID: ${devId || 'unavailable'}`;
+      el.textContent = `${ipLabel} · ID ${shortDev}`;
+    }
+
     function fmtMoney(v) {
       if (v === null || v === undefined) return 'Restricted';
       return '$' + Number(v).toLocaleString();
@@ -1110,10 +1296,14 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
       document.getElementById('loginError').textContent = '';
       const email = document.getElementById('email').value;
       const password = document.getElementById('password').value;
+      const devId = ensureDeviceId();
       const res = await fetch(`${PORTAL_BASE}/api/portal/login`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password })
+        headers: {
+          'Content-Type': 'application/json',
+          ...(devId ? { 'X-Device-Id': devId } : {}),
+        },
+        body: JSON.stringify({ email, password, device_id: devId })
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -1124,8 +1314,11 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
     }
 
     async function loadPortalData() {
-      const meRes = await fetch(`${PORTAL_BASE}/api/portal/me`);
+      const devId = ensureDeviceId();
+      const hdrs = devId ? { 'X-Device-Id': devId } : {};
+      const meRes = await fetch(`${PORTAL_BASE}/api/portal/me`, { headers: hdrs });
       if (!meRes.ok) {
+        if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
         document.getElementById('loginView').classList.remove('hidden');
         document.getElementById('portalView').classList.add('hidden');
         document.getElementById('sessionControls').classList.add('hidden');
@@ -1136,12 +1329,19 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
       document.getElementById('portalView').classList.remove('hidden');
       document.getElementById('sessionControls').classList.remove('hidden');
       document.getElementById('viewerBadge').textContent = `${me.email} (${me.role})`;
+      renderIdentityBadge(me.observed_ip, me.ip_type, devId);
+      if (!heartbeatTimer) {
+        sendDeviceHeartbeat();
+        heartbeatTimer = setInterval(() => {
+          if (document.visibilityState === 'visible') sendDeviceHeartbeat();
+        }, 45000);
+      }
       document.getElementById('scopeNote').textContent =
         me.role === 'hr_admin'
           ? 'HR Administrator scope: full directory and authorized synthetic compensation view.'
           : 'Employee scope: directory view with restricted visibility to your own compensation only.';
 
-      const empRes = await fetch(`${PORTAL_BASE}/api/portal/employees`);
+      const empRes = await fetch(`${PORTAL_BASE}/api/portal/employees`, { headers: hdrs });
       const empData = await empRes.json();
       const tbody = document.getElementById('employeesBody');
       tbody.innerHTML = '';
@@ -1161,7 +1361,7 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
 
       const payrollCard = document.getElementById('payrollCard');
       if (me.role === 'hr_admin') {
-        const payRes = await fetch(`${PORTAL_BASE}/api/portal/payroll`);
+        const payRes = await fetch(`${PORTAL_BASE}/api/portal/payroll`, { headers: hdrs });
         if (payRes.ok) {
           const payData = await payRes.json();
           const pBody = document.getElementById('payrollBody');
@@ -1185,6 +1385,7 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
     }
 
     async function signOut() {
+      if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
       await fetch(`${PORTAL_BASE}/api/portal/logout`, { method: 'POST' });
       await loadPortalData();
     }

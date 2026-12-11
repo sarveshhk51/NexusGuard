@@ -629,3 +629,71 @@ def test_placeholder_credentials_and_tokens_rejected(monkeypatch):
         )
         assert tamper_res.status_code == 401
         assert tamper_res.headers.get("X-NexusGuard-Auth-Code") == "INVALID_SIGNATURE"
+
+
+def test_dynamic_ip_and_browser_device_uuid_tracking(tmp_path, monkeypatch):
+    """Employee portal tracks proxy-verified public/private IP and browser UUID without static fallbacks."""
+    import uuid
+    from portal_db import init_portal_state_db, init_real_employee_database
+
+    real_db = tmp_path / "dyn_real.db"
+    state_db = tmp_path / "dyn_state.db"
+    monkeypatch.setattr(portal_app_mod, "REAL_DB_PATH", real_db)
+    monkeypatch.setattr(portal_app_mod, "AUTH_STATE_DB_PATH", state_db)
+    init_real_employee_database(real_db, force_recreate=True)
+    init_portal_state_db(state_db)
+
+    recorded_device_calls = []
+
+    async def _fake_register(self, **kwargs):
+        recorded_device_calls.append(("register", kwargs))
+        return {"ok": True}
+
+    async def _fake_heartbeat(self, **kwargs):
+        recorded_device_calls.append(("heartbeat", kwargs))
+        return {"ok": True}
+
+    monkeypatch.setattr(portal_app_mod.portal_state.ng_client, "is_configured", lambda: True)
+    monkeypatch.setattr(portal_app_mod.portal_state.ng_client.__class__, "register_device", _fake_register)
+    monkeypatch.setattr(portal_app_mod.portal_state.ng_client.__class__, "send_device_heartbeat", _fake_heartbeat)
+
+    with TestClient(portal_app_mod.app) as client:
+        html = client.get("/").text
+        assert "ng_emp_device_id" in html
+        assert "clientIdentityBadge" in html
+
+        dev_uuid = str(uuid.uuid4())
+        login_res = client.post(
+            "/api/portal/login",
+            headers={"X-Forwarded-For": "8.8.8.8", "X-Device-Id": dev_uuid},
+            json={"email": "hr.manager@northstar-demo.invalid", "password": "DemoHRPass!2026"},
+        )
+        assert login_res.status_code == 200
+        login_body = login_res.json()
+        assert login_body["observed_ip"] == "8.8.8.8"
+        assert login_body["ip_type"] == "public"
+        assert login_body["device_id"] == dev_uuid
+
+        # Unauthenticated heartbeat rejected
+        assert portal_app_mod._sanitize_device_id(dev_uuid) == dev_uuid
+        assert TestClient(portal_app_mod.app).post("/api/portal/device-heartbeat", json={"device_id": dev_uuid}).status_code == 401
+
+        # Missing proxy header does NOT fall back to 127.0.0.1 under testclient
+        me_no_ip = client.get("/api/portal/me", headers={"X-Device-Id": dev_uuid})
+        assert me_no_ip.status_code == 200
+        assert me_no_ip.json()["observed_ip"] is None
+        assert me_no_ip.json()["ip_type"] == "unknown"
+
+        # Authenticated device heartbeat forwards updated IPv6 address
+        hb_res = client.post(
+            "/api/portal/device-heartbeat",
+            headers={"X-Forwarded-For": "2001:4860:4860::8888", "X-Device-Id": dev_uuid},
+            json={"device_id": dev_uuid},
+        )
+        assert hb_res.status_code == 200
+        assert hb_res.json()["observed_ip"] == "2001:4860:4860::8888"
+        assert hb_res.json()["ip_type"] == "public"
+        assert hb_res.json()["heartbeat_forwarded"] is True
+        assert any(call[0] == "register" and call[1]["observed_ip"] == "8.8.8.8" for call in recorded_device_calls)
+        assert any(call[0] == "heartbeat" and call[1]["observed_ip"] == "2001:4860:4860::8888" for call in recorded_device_calls)
+
