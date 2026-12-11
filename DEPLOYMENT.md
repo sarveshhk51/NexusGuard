@@ -36,7 +36,7 @@ Non-deployed directories kept on `main`:
 ## 3. Render Backend Configuration (`backend` branch)
 
 ### Runtime & Build Commands
-- **Runtime**: Python `3.11.9` (or `3.11+`)
+- **Runtime**: Python `3.12.8` (`backend/.python-version`), single PostgreSQL driver `psycopg[binary]>=3.2.0` (`postgresql+psycopg://`)
 - **Build Command**:
   ```bash
   pip install -r requirements.txt
@@ -63,7 +63,7 @@ See [`backend/.env.example`](backend/.env.example) for the complete template:
 | `ENVIRONMENT` | Enables strict production defaults | `production` |
 | `LOG_LEVEL` | Application log verbosity | `INFO` |
 | `ENABLE_API_DOCS` | Expose Swagger/ReDoc in prod (`false` recommended) | `false` |
-| `METADATA_DATABASE_URL` | Render PostgreSQL Internal/External connection URL (`DATABASE_URL` is also accepted) | `fromDatabase` (`postgres://` auto-normalized to `postgresql://`) |
+| `METADATA_DATABASE_URL` | Render PostgreSQL Internal/External connection URL (`DATABASE_URL` / `METADATA_DB_URL` also accepted; normalized to `postgresql+psycopg://`) | `fromDatabase` (placeholder hostnames rejected; no SQLite fallback in prod) |
 | `DB_SSL_MODE` | PostgreSQL TLS requirement | `require` |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | SQLAlchemy pool tuning | `10` / `20` |
 | `AUTH_SESSION_SECRET` | Server secret for HMAC-SHA256 session token hashing | 64+ char random value (`generateValue: true` on Render) |
