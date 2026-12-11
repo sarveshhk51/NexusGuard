@@ -13,8 +13,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import text
 
-from app.compat.database_adapter import init_metadata_db, metadata_engine
-from app.auth.provision import bootstrap_admin_from_env
+from app.compat.database_adapter import (
+    DatabaseConfigError,
+    dispose_metadata_engines,
+    get_metadata_engine,
+    init_metadata_db,
+)
 from app.auth.security import IS_PRODUCTION, SESSION_SECRET
 from app.auth.router import router as auth_router
 from app.onboarding.router import router as sites_router
@@ -80,9 +84,16 @@ def resolve_allowed_origins() -> List[str]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize metadata tables and optional env-provisioned first admin."""
-    init_metadata_db()
-    bootstrap_admin_from_env()
+    """Controlled startup initialization (DB validation, migrations, worker) and shutdown disposal."""
+    try:
+        init_metadata_db()
+    except DatabaseConfigError as exc:
+        logger.critical("Startup aborted due to invalid database configuration: %s", exc)
+        raise
+    except Exception as exc:
+        logger.critical("Startup aborted because metadata database initialization failed: %s", exc)
+        raise
+
     if IS_PRODUCTION and not SESSION_SECRET:
         logger.warning(
             "AUTH_SESSION_SECRET / SECRET_KEY is not set in production; "
@@ -113,6 +124,7 @@ async def lifespan(app: FastAPI):
                 await worker_task
             except asyncio.CancelledError:
                 pass
+        dispose_metadata_engines()
 
 
 app = FastAPI(
@@ -165,23 +177,38 @@ def root():
 @app.get("/health", tags=["System"])
 @app.get("/api/health", tags=["System"])
 def health_check():
+    """
+    Production health verification reporting process status, database connectivity,
+    and subsystem availability without exposing credentials or internal connection details.
+    """
     db_ok = False
     try:
-        with metadata_engine.connect() as conn:
+        eng = get_metadata_engine()
+        with eng.connect() as conn:
             conn.execute(text("SELECT 1"))
         db_ok = True
+    except DatabaseConfigError as exc:
+        logger.error("Health check configuration error: %s", exc)
     except Exception as exc:
-        logger.error("Health check database probe failed: %s", exc)
+        logger.error("Health check database probe failed: %s", exc.__class__.__name__)
 
+    worker_mode = (
+        "in_process"
+        if os.getenv("ENABLE_IN_PROCESS_WORKER", "false").strip().lower() == "true"
+        else "external"
+    )
     payload = {
         "status": "healthy" if db_ok else "unhealthy",
+        "process": "ok",
         "database": "connected" if db_ok else "disconnected",
         "service": "NexusGuard Unified Cyber Deception Platform",
         "subsystems": {
-            "auth": "Session Authentication & Three-Tier RBAC",
-            "subsystem_2": "Schema Intelligence & Deception Engine",
-            "subsystem_3": "Threat Detection & WebSocket SOC",
-            "active_defense": "Dynamic IP Containment & Webhook Mitigation",
+            "auth": "available" if db_ok else "degraded",
+            "schema_intelligence": "available" if db_ok else "degraded",
+            "detection_and_alerts": "available" if db_ok else "degraded",
+            "active_defense": "available" if db_ok else "degraded",
+            "websocket": "available",
+            "background_worker": worker_mode,
         },
         "version": "1.0.0",
     }

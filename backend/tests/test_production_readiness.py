@@ -1,10 +1,12 @@
 """
-Tests verifying Render production readiness:
-- Health probe and DB check
-- Strict WebSocket Origin validation in production mode
+Tests verifying Render production readiness and strict database configuration:
+- Health probe distinguishing process health vs database availability (zero secret leaks)
+- Driver normalization onto single psycopg 3 dialect (postgresql+psycopg://)
+- Placeholder/malformed/missing DB URL rejection in production (no SQLite fallback)
+- URL-encoded password validation & credential redaction
+- Lazy engine initialization (no import-time connection) & clean lifespan shutdown disposal
+- Strict WebSocket Origin validation & CORS wildcard rejection
 - Three-tier RBAC (admin, analyst, viewer) enforcement
-- CORS wildcard rejection
-- Background monitor worker cycle
 """
 
 from datetime import datetime, timedelta, timezone
@@ -15,13 +17,18 @@ from starlette.websockets import WebSocketDisconnect
 from app.auth.models import UserSession
 from app.auth.security import generate_session_token, hash_session_token
 from app.auth.service import AuthService
+from app.compat import database_adapter
 from app.compat.database import get_db
+from app.compat.database_adapter import (
+    DatabaseConfigError,
+    redact_database_url,
+    resolve_metadata_db_url,
+    validate_database_url,
+)
 from app.main import app, resolve_allowed_origins
-from app.onboarding.models import MonitoredSite
-from app.worker import run_monitoring_cycle
 
 
-def test_health_endpoint_reports_database_status(db_session):
+def test_health_endpoint_reports_process_and_database_status(db_session):
     def override_get_db():
         yield db_session
 
@@ -32,9 +39,100 @@ def test_health_endpoint_reports_database_status(db_session):
             assert res.status_code == 200
             body = res.json()
             assert body["status"] == "healthy"
+            assert body["process"] == "ok"
             assert body["database"] == "connected"
+            assert body["subsystems"]["auth"] == "available"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_health_endpoint_distinguishes_db_outage_without_leaking_secrets(monkeypatch):
+    class _BrokenEngine:
+        url = "postgresql+psycopg://secretuser:TopSecretPass99@dpg-internal:5432/prod"
+
+        def connect(self):
+            raise RuntimeError("psycopg.OperationalError: password TopSecretPass99 failed on dpg-internal")
+
+    monkeypatch.setattr("app.main.get_metadata_engine", lambda: _BrokenEngine())
+    with TestClient(app) as client:
+        res = client.get("/health")
+        assert res.status_code == 503
+        body = res.json()
+        assert body["status"] == "unhealthy"
+        assert body["process"] == "ok"
+        assert body["database"] == "disconnected"
+        serialized = str(body)
+        assert "TopSecretPass99" not in serialized
+        assert "dpg-internal" not in serialized
+
+
+def test_database_url_validation_rejects_placeholders_and_malformed_urls(monkeypatch):
+    bad_urls = [
+        "",
+        "not-a-url",
+        "postgresql://USER:PASSWORD@HOST:5432/DATABASE",
+        "postgresql://user:password@host:5432/nexusguard",
+        "postgresql+psycopg://<RENDER_DB_USER>:<RENDER_DB_PASSWORD>@<RENDER_DB_HOST>:5432/<RENDER_DB_NAME>",
+        "postgresql://realuser:realpass@your-host.render.com:5432/mydb",
+        "postgresql://realuser:realpass@dpg-123.oregon-postgres.render.com:5432/",
+        "http://dpg-123.render.com:5432/db",
+    ]
+    for bad in bad_urls:
+        with pytest.raises(DatabaseConfigError):
+            validate_database_url(bad, allow_sqlite=False)
+
+    # Localhost DB must be rejected in production mode
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.delenv("ALLOW_LOCAL_DB_IN_PROD", raising=False)
+    with pytest.raises(DatabaseConfigError):
+        validate_database_url("postgresql://postgres:secret@localhost:5432/nexusguard", allow_sqlite=False)
+
+    # Missing env vars in production must fail fast without falling back to SQLite
+    monkeypatch.delenv("METADATA_DB_URL", raising=False)
+    monkeypatch.delenv("METADATA_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with pytest.raises(DatabaseConfigError) as exc_info:
+        resolve_metadata_db_url()
+    assert "SQLite fallback is disabled in production" in str(exc_info.value)
+
+
+def test_database_url_normalizes_to_psycopg3_handles_encoded_passwords_and_redacts(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "postgres://ng_user:p%40ss%23word%2F123@dpg-abc123-a.oregon-postgres.render.com:5432/nexusguard_db",
+    )
+    monkeypatch.delenv("METADATA_DB_URL", raising=False)
+    monkeypatch.delenv("METADATA_DATABASE_URL", raising=False)
+
+    resolved = resolve_metadata_db_url()
+    assert resolved.startswith("postgresql+psycopg://")
+    assert "p%40ss%23word%2F123" in resolved
+
+    redacted = redact_database_url(resolved)
+    assert "p%40ss%23word%2F123" not in redacted
+    assert "ng_user:***@" in redacted
+    assert "dpg-abc123-a.oregon-postgres.render.com:5432/nexusguard_db" in redacted
+
+    # Also normalizes explicit postgresql+psycopg2:// to single psycopg 3 driver
+    assert validate_database_url(
+        "postgresql+psycopg2://ng:pw@dpg-host.render.com:5432/db",
+        allow_sqlite=False,
+    ).startswith("postgresql+psycopg://")
+
+
+def test_lifespan_disposes_engine_on_shutdown(monkeypatch):
+    disposed = {"called": False}
+    orig_dispose = database_adapter.dispose_metadata_engines
+
+    def _spy_dispose():
+        disposed["called"] = True
+        orig_dispose()
+
+    monkeypatch.setattr("app.main.dispose_metadata_engines", _spy_dispose)
+    with TestClient(app):
+        assert disposed["called"] is False
+    assert disposed["called"] is True
 
 
 def test_cors_origins_rejects_wildcard(monkeypatch):

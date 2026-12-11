@@ -10,6 +10,8 @@ from app.auth.dependencies import get_current_user, require_roles, require_targe
 from app.auth.models import User
 from app.compat.database_adapter import (
     DatabaseAdapterCompat,
+    DatabaseConfigError,
+    _is_production,
     get_metadata_db,
     get_sqlite_target_demo_path,
 )
@@ -23,17 +25,31 @@ router = APIRouter(prefix="/api/targets", tags=["Schema Intelligence"])
 
 
 def get_target_adapter(target_id: int) -> DatabaseAdapterCompat:
-    """Resolves target database connection URL for a given target ID."""
-    url = os.getenv(f"TARGET_{target_id}_URL")
+    """Resolves and validates optional target database connection URL for a given target ID."""
+    url = os.getenv(f"TARGET_{target_id}_URL", "").strip()
     if not url:
-        if target_id == 1 and os.getenv("POSTGRES_TARGET_URL"):
-            url = os.getenv("POSTGRES_TARGET_URL")
-        elif target_id == 2 and os.getenv("MYSQL_TARGET_URL"):
-            url = os.getenv("MYSQL_TARGET_URL")
+        if target_id == 1 and os.getenv("POSTGRES_TARGET_URL", "").strip():
+            url = os.getenv("POSTGRES_TARGET_URL", "").strip()
+        elif target_id == 2 and os.getenv("MYSQL_TARGET_URL", "").strip():
+            url = os.getenv("MYSQL_TARGET_URL", "").strip()
+        elif _is_production() and os.getenv("ENABLE_DEMO_TARGET_DB", "false").lower() != "true":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    f"Target database URL for target {target_id} is not configured. "
+                    f"Set TARGET_{target_id}_URL (or POSTGRES_TARGET_URL / MYSQL_TARGET_URL)."
+                ),
+            )
         else:
             ensure_demo_target_db()
             url = os.getenv("DEFAULT_TARGET_URL", f"sqlite:///{get_sqlite_target_demo_path()}")
-    return DatabaseAdapterCompat(url)
+    try:
+        return DatabaseAdapterCompat(url, allow_sqlite=not _is_production())
+    except DatabaseConfigError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        )
 
 
 @router.post(

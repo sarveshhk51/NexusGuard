@@ -16,7 +16,7 @@ services:
     healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
-        value: "3.11.9"
+        value: "3.12.8"
       - key: ENVIRONMENT
         value: production
       - key: LOG_LEVEL
@@ -53,7 +53,7 @@ services:
     startCommand: python -m app.worker
     envVars:
       - key: PYTHON_VERSION
-        value: "3.11.9"
+        value: "3.12.8"
       - key: ENVIRONMENT
         value: production
       - key: LOG_LEVEL

@@ -11,7 +11,11 @@ import sys
 
 from app.auth.models import User
 from app.auth.service import AuthService
-from app.compat.database_adapter import MetadataSessionLocal, init_metadata_db
+from app.compat.database_adapter import (
+    MetadataSessionLocal,
+    dispose_metadata_engines,
+    init_metadata_db,
+)
 
 
 def bootstrap_admin_from_env() -> None:
@@ -92,6 +96,7 @@ def main(argv=None) -> int:
         return 1
     finally:
         db.close()
+        dispose_metadata_engines()
 
 
 if __name__ == "__main__":

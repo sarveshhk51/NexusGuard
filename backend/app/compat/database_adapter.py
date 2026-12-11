@@ -1,40 +1,221 @@
 """
 Compatibility Adapter Layer for NexusGuard.
-Provides unified database connection and session management across all subsystems.
-Does NOT seed demo telemetry on normal startup.
+Provides unified lazy database engine initialization, strict environment validation,
+single-driver PostgreSQL normalization (psycopg 3), connection pooling, SSL/TLS,
+safe logging redaction, idempotent schema migrations, and clean shutdown disposal.
+Does NOT connect to PostgreSQL or seed demo telemetry at Python module import time.
 """
 
-import importlib.util
+import logging
 import os
+from pathlib import Path
 import threading
-from urllib.parse import urlparse
+from typing import Any, Optional
+from urllib.parse import urlparse, urlunparse
+
+from dotenv import load_dotenv
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 
+# Load local .env if present (never overrides explicitly exported Render/container env vars)
+_BACKEND_DIR = Path(__file__).resolve().parents[2]
+load_dotenv(_BACKEND_DIR / ".env", override=False)
 
-def _normalize_db_url(raw_url: str) -> str:
-    url = (raw_url or "").strip()
-    if url.startswith("postgres://"):
-        url = "postgresql://" + url[len("postgres://"):]
-    if url.startswith("postgresql://"):
-        has_psycopg2 = importlib.util.find_spec("psycopg2") is not None
-        has_psycopg3 = importlib.util.find_spec("psycopg") is not None
-        if not has_psycopg2 and has_psycopg3:
-            url = "postgresql+psycopg://" + url[len("postgresql://"):]
-    return url
+logger = logging.getLogger("nexusguard.database")
+
+_PLACEHOLDER_HOSTS = frozenset({
+    "host",
+    "your-host",
+    "your_host",
+    "db-host",
+    "target-db-host",
+    "placeholder",
+    "<host>",
+    "<render_db_host>",
+    "example.com",
+    "postgres.example.com",
+})
+
+_PLACEHOLDER_LITERALS = frozenset({
+    "user",
+    "username",
+    "your-user",
+    "your_user",
+    "<user>",
+    "<render_db_user>",
+    "password",
+    "your-password",
+    "your_password",
+    "<password>",
+    "<render_db_password>",
+    "database",
+    "your-database",
+    "dbname",
+    "<database>",
+    "<render_db_name>",
+})
 
 
-_DEFAULT_SQLITE_URL = (
-    "sqlite:////tmp/nexusguard_metadata.db"
-    if os.getenv("VERCEL")
-    else "sqlite:///nexusguard_metadata.db"
-)
-METADATA_DB_URL = _normalize_db_url(
-    os.getenv("METADATA_DATABASE_URL")
-    or os.getenv("DATABASE_URL")
-    or _DEFAULT_SQLITE_URL
-)
+class DatabaseConfigError(RuntimeError):
+    """Raised when required database configuration is missing, malformed, or uses placeholders."""
+
+
+def _is_production() -> bool:
+    return (
+        os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+        or os.getenv("RENDER", "").strip().lower() in ("1", "true", "yes")
+        or os.getenv("VERCEL", "").strip().lower() in ("1", "true", "yes")
+    )
+
+
+def redact_database_url(raw_url: str) -> str:
+    """Return connection URL with password masked for safe logging."""
+    if not raw_url:
+        return "<unset>"
+    try:
+        parsed = urlparse(raw_url)
+        if not parsed.scheme:
+            return "<invalid-url>"
+        if parsed.password is not None:
+            userinfo = f"{parsed.username or ''}:***@"
+            host_port = parsed.hostname or ""
+            if parsed.port:
+                host_port = f"{host_port}:{parsed.port}"
+            return urlunparse(
+                (parsed.scheme, f"{userinfo}{host_port}", parsed.path, parsed.params, parsed.query, parsed.fragment)
+            )
+        return raw_url
+    except Exception:
+        return "<unparseable-url>"
+
+
+def _normalize_postgres_driver(url: str) -> str:
+    """Standardize all PostgreSQL connection schemes onto the single psycopg 3 driver."""
+    trimmed = (url or "").strip()
+    lower = trimmed.lower()
+    for prefix in (
+        "postgres://",
+        "postgresql://",
+        "postgresql+psycopg2://",
+        "postgresql+psycopg://",
+    ):
+        if lower.startswith(prefix):
+            return "postgresql+psycopg://" + trimmed[len(prefix):]
+    return trimmed
+
+
+def validate_database_url(
+    raw_url: str,
+    *,
+    var_name: str = "METADATA_DATABASE_URL",
+    allow_sqlite: bool = True,
+) -> str:
+    """
+    Validate and normalize a database connection URL before passing it to SQLAlchemy.
+    Supports URL-encoded passwords and rejects empty, malformed, or placeholder URLs.
+    """
+    trimmed = (raw_url or "").strip()
+    if not trimmed:
+        raise DatabaseConfigError(
+            f"Missing database URL: set {var_name} (or DATABASE_URL) in environment variables."
+        )
+
+    normalized = _normalize_postgres_driver(trimmed)
+    parsed = urlparse(normalized)
+    scheme = (parsed.scheme or "").lower()
+
+    if not scheme:
+        raise DatabaseConfigError(
+            f"Malformed database URL in {var_name}: missing URL scheme."
+        )
+
+    if scheme.startswith("sqlite"):
+        if not allow_sqlite:
+            raise DatabaseConfigError(
+                f"SQLite is not permitted for {var_name} in production. "
+                "Configure a valid PostgreSQL connection URL in METADATA_DATABASE_URL or DATABASE_URL."
+            )
+        return normalized
+
+    supported_prefixes = ("postgresql+psycopg", "mysql", "mysql+pymysql")
+    if not any(scheme == p or scheme.startswith(f"{p}+") for p in supported_prefixes):
+        raise DatabaseConfigError(
+            f"Unsupported database scheme '{scheme}' in {var_name}. "
+            "Expected PostgreSQL (postgresql:// or postgresql+psycopg://)."
+        )
+
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise DatabaseConfigError(
+            f"Malformed database URL in {var_name}: missing database hostname."
+        )
+
+    lower_host = host.lower()
+    if (
+        lower_host in _PLACEHOLDER_HOSTS
+        or lower_host.startswith("<")
+        or lower_host.startswith("your-")
+        or "replace-with" in lower_host
+    ):
+        raise DatabaseConfigError(
+            f"Placeholder hostname '{host}' detected in {var_name}. "
+            "Replace template placeholders with your actual Render PostgreSQL Internal Database URL."
+        )
+
+    if _is_production() and lower_host in ("localhost", "127.0.0.1", "::1"):
+        if os.getenv("ALLOW_LOCAL_DB_IN_PROD", "false").strip().lower() != "true":
+            raise DatabaseConfigError(
+                f"Database hostname '{host}' in {var_name} is not reachable in production. "
+                "Set METADATA_DATABASE_URL / DATABASE_URL to your Render PostgreSQL URL."
+            )
+
+    db_name = (parsed.path or "").lstrip("/").strip()
+    if not db_name or db_name.lower() in _PLACEHOLDER_LITERALS or db_name.startswith("<"):
+        raise DatabaseConfigError(
+            f"Invalid or placeholder database name in {var_name}. Verify the full PostgreSQL connection string."
+        )
+
+    if parsed.username and (
+        parsed.username.lower() in _PLACEHOLDER_LITERALS or parsed.username.startswith("<")
+    ) and lower_host in _PLACEHOLDER_HOSTS:
+        raise DatabaseConfigError(
+            f"Placeholder credentials detected in {var_name}. Supply your real database URL."
+        )
+
+    if parsed.password and (
+        "replace-with" in parsed.password.lower() or parsed.password.startswith("<")
+    ):
+        raise DatabaseConfigError(
+            f"Placeholder password detected in {var_name}. Supply your real database credentials."
+        )
+
+    return normalized
+
+
+def resolve_metadata_db_url() -> str:
+    """
+    Resolve and validate the metadata database URL.
+    Checks METADATA_DB_URL -> METADATA_DATABASE_URL -> DATABASE_URL.
+    In production, PostgreSQL is mandatory and automatic SQLite fallback is disabled.
+    """
+    is_prod = _is_production()
+    for env_name in ("METADATA_DB_URL", "METADATA_DATABASE_URL", "DATABASE_URL"):
+        candidate = os.getenv(env_name, "").strip()
+        if candidate:
+            return validate_database_url(
+                candidate,
+                var_name=env_name,
+                allow_sqlite=not is_prod,
+            )
+
+    if is_prod:
+        raise DatabaseConfigError(
+            "Missing PostgreSQL configuration: set METADATA_DATABASE_URL or DATABASE_URL "
+            "in Render environment variables. SQLite fallback is disabled in production."
+        )
+
+    return "sqlite:///nexusguard_metadata.db"
 
 
 def _build_engine_kwargs(url: str) -> dict:
@@ -52,33 +233,114 @@ def _build_engine_kwargs(url: str) -> dict:
         "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT", "30")),
         "pool_recycle": int(os.getenv("DB_POOL_RECYCLE", "1800")),
     }
-    if lower.startswith("postgresql") and "sslmode=" not in lower:
-        parsed_host = (urlparse(url).hostname or "").lower()
-        default_ssl = "disable" if parsed_host in ("localhost", "127.0.0.1", "::1") else "require"
-        ssl_mode = os.getenv("DB_SSL_MODE", default_ssl).strip()
-        if ssl_mode:
-            kwargs["connect_args"] = {"sslmode": ssl_mode}
+    if lower.startswith("postgresql"):
+        connect_args: dict[str, Any] = {
+            "connect_timeout": int(os.getenv("DB_CONNECT_TIMEOUT", "10")),
+        }
+        if "sslmode=" not in lower:
+            parsed_host = (urlparse(url).hostname or "").lower()
+            default_ssl = "disable" if parsed_host in ("localhost", "127.0.0.1", "::1") else "require"
+            ssl_mode = os.getenv("DB_SSL_MODE", default_ssl).strip()
+            if ssl_mode:
+                connect_args["sslmode"] = ssl_mode
+        kwargs["connect_args"] = connect_args
     elif "mysql" in lower:
         target_ssl = os.getenv("DB_SSL_MODE", "").strip().lower()
+        connect_args = {"connect_timeout": int(os.getenv("DB_CONNECT_TIMEOUT", "10"))}
         if target_ssl in ("require", "verify-ca", "verify-full"):
-            kwargs["connect_args"] = {"ssl": {}}
+            connect_args["ssl"] = {}
+        kwargs["connect_args"] = connect_args
     return kwargs
 
 
+_engine_lock = threading.Lock()
 _init_lock = threading.Lock()
+_metadata_engine: Optional[Engine] = None
+_metadata_engine_url: Optional[str] = None
+_session_factory: Optional[sessionmaker] = None
 _default_db_initialized = False
-metadata_engine = create_engine(
-    METADATA_DB_URL,
-    **_build_engine_kwargs(METADATA_DB_URL),
-)
-MetadataSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=metadata_engine)
 
-engine = metadata_engine
+
+def get_metadata_engine(*, force_reinit: bool = False) -> Engine:
+    """
+    Lazily validate configuration and return the unified metadata SQLAlchemy engine.
+    Avoids connecting or instantiating PostgreSQL drivers during module import.
+    """
+    global _metadata_engine, _metadata_engine_url, _session_factory
+    with _engine_lock:
+        if _metadata_engine is None or force_reinit:
+            if _metadata_engine is not None:
+                _metadata_engine.dispose()
+                _metadata_engine = None
+                _session_factory = None
+            url = resolve_metadata_db_url()
+            safe_url = redact_database_url(url)
+            logger.info("Initializing NexusGuard metadata database engine (%s)", safe_url)
+            try:
+                eng = create_engine(url, **_build_engine_kwargs(url))
+            except Exception as exc:
+                logger.error("Failed to create SQLAlchemy engine for %s: %s", safe_url, exc)
+                raise
+            _metadata_engine = eng
+            _metadata_engine_url = url
+            _session_factory = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+        return _metadata_engine
+
+
+def get_session_factory() -> sessionmaker:
+    """Return the sessionmaker bound to the initialized metadata engine."""
+    get_metadata_engine()
+    assert _session_factory is not None
+    return _session_factory
+
+
+def MetadataSessionLocal():
+    """Create a new database session using the lazily initialized metadata engine."""
+    factory = get_session_factory()
+    return factory()
+
+
 SessionLocal = MetadataSessionLocal
 
 
+def dispose_metadata_engines() -> None:
+    """Dispose pooled metadata database connections cleanly on application shutdown."""
+    global _metadata_engine, _metadata_engine_url, _session_factory, _default_db_initialized
+    with _engine_lock:
+        if _metadata_engine is not None:
+            logger.info("Disposing NexusGuard metadata database engine...")
+            try:
+                _metadata_engine.dispose()
+            finally:
+                _metadata_engine = None
+                _metadata_engine_url = None
+                _session_factory = None
+                _default_db_initialized = False
+
+
+def verify_database_connection(target_engine: Optional[Engine] = None) -> None:
+    """Execute a lightweight connectivity probe (`SELECT 1`). Raises on failure."""
+    eng = target_engine or get_metadata_engine()
+    safe_url = redact_database_url(str(eng.url))
+    try:
+        with eng.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as exc:
+        logger.error("Database connectivity check failed for %s: %s", safe_url, exc)
+        raise
+
+
+def __getattr__(name: str) -> Any:
+    """Backwards-compatible lazy attribute access for legacy imports."""
+    if name in ("metadata_engine", "engine"):
+        return get_metadata_engine()
+    if name == "METADATA_DB_URL":
+        return resolve_metadata_db_url()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def get_sqlite_decoy_db_path() -> str:
-    """Return a writable SQLite decoy DB path for both local dev and Vercel /tmp."""
+    """Return a writable SQLite decoy DB path for local dev."""
     custom = os.getenv("NEXUSGUARD_DECOY_DB_PATH", "").strip()
     if custom:
         return custom
@@ -86,7 +348,7 @@ def get_sqlite_decoy_db_path() -> str:
 
 
 def get_sqlite_target_demo_path() -> str:
-    """Return a writable SQLite demo target DB path for both local dev and Vercel /tmp."""
+    """Return a writable SQLite demo target DB path for local dev."""
     custom = os.getenv("NEXUSGUARD_TARGET_DEMO_DB_PATH", "").strip()
     if custom:
         return custom
@@ -94,10 +356,14 @@ def get_sqlite_target_demo_path() -> str:
 
 
 class DatabaseAdapterCompat:
-    """Compatibility shim providing target database engines."""
+    """Compatibility shim providing validated target database engines."""
 
-    def __init__(self, connection_url: str):
-        normalized = _normalize_db_url(connection_url)
+    def __init__(self, connection_url: str, *, allow_sqlite: bool = True):
+        normalized = validate_database_url(
+            connection_url,
+            var_name="TARGET_DATABASE_URL",
+            allow_sqlite=allow_sqlite,
+        )
         self.connection_url = normalized
         self._engine: Engine = create_engine(normalized, **_build_engine_kwargs(normalized))
         if "sqlite" in normalized.lower():
@@ -130,10 +396,10 @@ class DatabaseAdapterCompat:
 
 
 def _ensure_schema_migrations(eng: Engine) -> None:
-    """Safely add tenant_id and website telemetry columns to existing SQLite/SQL tables."""
+    """Safely add tenant_id and website telemetry columns to existing SQLite/PostgreSQL tables."""
     inspector = inspect(eng)
     is_postgres = eng.dialect.name == "postgresql"
-    dt_type = "TIMESTAMP" if is_postgres else "DATETIME"
+    dt_type = "TIMESTAMP WITH TIME ZONE" if is_postgres else "DATETIME"
     bool_false = "FALSE" if is_postgres else "0"
     tables_needing_tenant = [
         "nexusguard_security_events",
@@ -219,8 +485,8 @@ def _ensure_schema_migrations(eng: Engine) -> None:
                     )
 
 
-def init_metadata_db(target_engine=None):
-    """Initializes all metadata database tables without seeding demo events."""
+def init_metadata_db(target_engine: Optional[Engine] = None):
+    """Initializes all metadata database tables and ensures safe migrations without seeding demo telemetry."""
     global _default_db_initialized
     if target_engine is None and _default_db_initialized:
         return
@@ -236,30 +502,26 @@ def init_metadata_db(target_engine=None):
         from app.security_events.models import Base as SecurityBase
         from app.defense.models import BlockedIP  # noqa: F401
 
-        eng = target_engine or metadata_engine
+        eng = target_engine or get_metadata_engine()
+        verify_database_connection(eng)
+
         AuthBase.metadata.create_all(bind=eng)
         SchemaBase.metadata.create_all(bind=eng)
         DeceptionBase.metadata.create_all(bind=eng)
         SecurityBase.metadata.create_all(bind=eng)
         _ensure_schema_migrations(eng)
 
+        session = sessionmaker(bind=eng)()
         try:
-            session = sessionmaker(bind=eng)()
-            try:
-                if session.query(Tenant).count() == 0:
-                    session.add(Tenant(slug="default", name="NexusGuard Primary"))
-                    session.commit()
-            finally:
-                session.close()
-        except Exception:
-            pass
+            if session.query(Tenant).count() == 0:
+                session.add(Tenant(slug="default", name="NexusGuard Primary"))
+                session.commit()
+        finally:
+            session.close()
 
         if target_engine is None:
-            try:
-                from app.auth.provision import bootstrap_admin_from_env
-                bootstrap_admin_from_env()
-            except Exception:
-                pass
+            from app.auth.provision import bootstrap_admin_from_env
+            bootstrap_admin_from_env()
             _default_db_initialized = True
 
 
