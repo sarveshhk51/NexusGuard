@@ -127,6 +127,8 @@ async def lifespan(app: FastAPI):
         dispose_metadata_engines()
 
 
+_API_DOCS_ENABLED = not IS_PRODUCTION or os.getenv("ENABLE_API_DOCS", "false").lower() == "true"
+
 app = FastAPI(
     title="NexusGuard — Cyber Deception & Database Defense Platform",
     description=(
@@ -135,8 +137,9 @@ app = FastAPI(
         "real-time threat detection, live WebSocket SOC broadcasting, and dynamic IP containment."
     ),
     version="1.0.0",
-    docs_url="/docs" if not IS_PRODUCTION or os.getenv("ENABLE_API_DOCS", "false").lower() == "true" else None,
-    redoc_url="/redoc" if not IS_PRODUCTION or os.getenv("ENABLE_API_DOCS", "false").lower() == "true" else None,
+    docs_url="/docs" if _API_DOCS_ENABLED else None,
+    redoc_url="/redoc" if _API_DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if _API_DOCS_ENABLED else None,
     lifespan=lifespan,
 )
 

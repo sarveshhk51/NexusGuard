@@ -128,6 +128,26 @@ def check_dns_txt_challenge(domain: str, expected_token: str) -> Tuple[bool, str
             False,
             f"TXT record '{expected_value}' was not found on {challenge_host}. DNS propagation may still be in progress.",
         )
+    except FileNotFoundError:
+        # Container environments (e.g. Render Python) often omit nslookup; fall back to DoH JSON lookup
+        try:
+            with httpx.Client(timeout=4.0, follow_redirects=False) as client:
+                resp = client.get(
+                    "https://dns.google/resolve",
+                    params={"name": challenge_host, "type": "TXT"},
+                    headers={"Accept": "application/dns-json"},
+                )
+                if resp.status_code == 200:
+                    answers = resp.json().get("Answer", []) or []
+                    for ans in answers:
+                        if expected_value in str(ans.get("data", "")):
+                            return True, f"Verified DNS TXT record on {challenge_host}."
+            return (
+                False,
+                f"TXT record '{expected_value}' was not found on {challenge_host}. DNS propagation may still be in progress.",
+            )
+        except Exception as exc:
+            return False, f"DNS TXT check failed: {exc}"
     except Exception as exc:
         return False, f"DNS TXT check failed: {exc}"
 

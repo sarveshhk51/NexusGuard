@@ -3,6 +3,7 @@ Deception Engine REST API Endpoints for NexusGuard.
 Requires authenticated SOC user context and enforces tenant target ownership.
 """
 
+import logging
 from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
@@ -10,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.api.schema_intelligence import get_target_adapter
 from app.auth.dependencies import get_current_user, require_roles, require_target_access
 from app.auth.models import User
-from app.compat.database_adapter import get_metadata_db
+from app.compat.database_adapter import _is_production, get_metadata_db, redact_database_url
 from app.deception.constants import DECOY_SCHEMA_NAME, DeploymentStatus
 from app.deception.generator import DecoyGenerator
 from app.deception.models import DecoyDeploymentRecord
@@ -18,6 +19,7 @@ from app.deception.verification import DecoyVerificationService, VerificationRes
 from app.schema_intelligence.snapshot import SnapshotRepository
 
 router = APIRouter(prefix="/api/targets", tags=["Deception Engine"])
+logger = logging.getLogger("nexusguard.api.deception")
 
 # Ephemeral cache keyed by (tenant_id, deployment_id) to isolate datasets across tenants
 _DATASET_CACHE: dict[tuple[int, int], dict[str, list[dict[str, Any]]]] = {}
@@ -73,9 +75,15 @@ def generate_decoy(
             "created_at": record.created_at,
         }
     except Exception as e:
+        logger.exception("Decoy generation failed for target %s", target_id)
+        detail = (
+            "Decoy generation failed. Ensure a valid schema snapshot exists for this target."
+            if _is_production()
+            else f"Decoy generation failed: {redact_database_url(str(e))}"
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Decoy generation failed: {str(e)}",
+            detail=detail,
         )
 
 
@@ -140,9 +148,15 @@ def deploy_decoy(
             "deployed_at": record.deployed_at,
         }
     except Exception as e:
+        logger.exception("Decoy deployment failed for target %s", target_id)
+        detail = (
+            "Decoy deployment failed. Verify target database connectivity and privileges."
+            if _is_production()
+            else f"Decoy deployment failed: {redact_database_url(str(e))}"
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Decoy deployment failed: {str(e)}",
+            detail=detail,
         )
 
 
@@ -217,9 +231,15 @@ def remove_decoy(
             "removed_at": record.removed_at if record else None,
         }
     except Exception as e:
+        logger.exception("Decoy removal failed for target %s", target_id)
+        detail = (
+            "Failed to remove decoy schema from target database."
+            if _is_production()
+            else f"Failed to remove decoy: {redact_database_url(str(e))}"
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to remove decoy: {str(e)}",
+            detail=detail,
         )
 
 

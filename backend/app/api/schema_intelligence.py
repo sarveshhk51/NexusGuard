@@ -3,6 +3,7 @@ Schema Intelligence REST API Endpoints for NexusGuard.
 Requires authenticated SOC user context and enforces tenant target ownership.
 """
 
+import logging
 import os
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
@@ -14,6 +15,7 @@ from app.compat.database_adapter import (
     _is_production,
     get_metadata_db,
     get_sqlite_target_demo_path,
+    redact_database_url,
 )
 from app.compat.seed_demo import ensure_demo_target_db
 from app.schema_intelligence.graph import ReactFlowGraph, SchemaGraphService
@@ -22,6 +24,7 @@ from app.schema_intelligence.reflection import SchemaReflectionService
 from app.schema_intelligence.snapshot import SnapshotRepository
 
 router = APIRouter(prefix="/api/targets", tags=["Schema Intelligence"])
+logger = logging.getLogger("nexusguard.api.schema_intelligence")
 
 
 def get_target_adapter(target_id: int) -> DatabaseAdapterCompat:
@@ -72,9 +75,15 @@ def reflect_target_schema(
         SnapshotRepository.save_snapshot(session, snapshot, tenant_id=current_user.tenant_id)
         return snapshot
     except Exception as e:
+        logger.exception("Schema reflection failed for target %s", target_id)
+        detail = (
+            f"Schema reflection failed for target {target_id}. Check target DB connectivity and permissions."
+            if _is_production()
+            else f"Schema reflection failed for target {target_id}: {redact_database_url(str(e))}"
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Schema reflection failed for target {target_id}: {str(e)}",
+            detail=detail,
         )
 
 

@@ -268,3 +268,93 @@ def test_websocket_rejects_untrusted_origin(db_session, monkeypatch):
                 assert ws.receive_text() == "pong"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_simulate_attack_resolves_tenant_target_when_omitted_and_rejects_cross_tenant(db_session):
+    from fastapi import FastAPI
+    from app.auth.dependencies import get_current_user
+    from app.auth.models import TenantTarget
+    from app.defense.router import router as defense_router
+
+    svc = AuthService(db_session)
+    u1 = svc.provision_user(
+        email="sim-t1@nexusguard.local",
+        password="SimPassword!2026",
+        full_name="Sim Tenant 1",
+        tenant_slug="sim-tenant-1",
+        tenant_name="Sim Tenant 1",
+        role="admin",
+    )
+    u2 = svc.provision_user(
+        email="sim-t2@nexusguard.local",
+        password="SimPassword!2026",
+        full_name="Sim Tenant 2",
+        tenant_slug="sim-tenant-2",
+        tenant_name="Sim Tenant 2",
+        role="admin",
+    )
+    db_session.add(TenantTarget(target_id=1, tenant_id=u1.tenant_id, name="t1-target"))
+    db_session.commit()
+
+    mini = FastAPI()
+    mini.include_router(defense_router)
+    mini.dependency_overrides[get_db] = lambda: (yield db_session)
+    mini.dependency_overrides[get_current_user] = lambda: u2
+    with TestClient(mini) as c_u2:
+        res_forbidden = c_u2.post(
+            "/api/defense/simulate-attack",
+            json={"scenario": "decoy_breach", "attacker_ip": "203.0.113.71", "target_id": 1},
+        )
+        assert res_forbidden.status_code == 403
+
+        res_ok = c_u2.post(
+            "/api/defense/simulate-attack",
+            json={"scenario": "decoy_breach", "attacker_ip": "203.0.113.72"},
+        )
+        assert res_ok.status_code == 200
+        assert res_ok.json()["detection_engine"]["triggered"] is True
+
+
+def test_blocklist_cache_invalidation_and_openapi_flag(monkeypatch, db_session):
+    import os
+    import subprocess
+    import sys
+    from app.defense.service import DefenseService, get_cached_active_blocked_ips, invalidate_blocked_ip_cache
+
+    monkeypatch.setenv("BLOCKLIST_CACHE_TTL_SECONDS", "30")
+    invalidate_blocked_ip_cache()
+
+    class _NoCloseSessionProxy:
+        def __init__(self, sess):
+            self._sess = sess
+        def query(self, *args, **kwargs):
+            return self._sess.query(*args, **kwargs)
+        def close(self):
+            pass
+
+    svc = DefenseService(db_session)
+    assert "203.0.113.90" not in get_cached_active_blocked_ips(lambda: _NoCloseSessionProxy(db_session))
+
+    svc.block_ip(ip_address="203.0.113.90", reason="Cache check", tenant_id=1)
+    assert "203.0.113.90" in get_cached_active_blocked_ips(lambda: _NoCloseSessionProxy(db_session))
+
+    assert svc.unblock_ip("203.0.113.90", tenant_id=1) is True
+    assert "203.0.113.90" not in get_cached_active_blocked_ips(lambda: _NoCloseSessionProxy(db_session))
+    invalidate_blocked_ip_cache()
+
+    # Subprocess verifies real production startup disables /docs, /redoc, and /openapi.json
+    env = os.environ.copy()
+    env["ENVIRONMENT"] = "production"
+    env["ENABLE_API_DOCS"] = "false"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from app.main import app; assert app.docs_url is None and app.redoc_url is None and app.openapi_url is None",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
