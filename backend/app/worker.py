@@ -15,7 +15,11 @@ import time
 from datetime import datetime, timezone
 
 from app.auth.models import UserSession
-from app.compat.database_adapter import MetadataSessionLocal, init_metadata_db
+from app.compat.database_adapter import (
+    MetadataSessionLocal,
+    dispose_metadata_engines,
+    init_metadata_db,
+)
 from app.onboarding.health import compute_site_health
 from app.onboarding.models import MonitoredSite
 
@@ -81,23 +85,26 @@ def main() -> int:
     interval = max(10, int(os.getenv("WORKER_INTERVAL_SECONDS", "30")))
     backoff = interval
     logger.info("Initializing NexusGuard background monitor worker (interval=%ss)...", interval)
-    init_metadata_db()
+    try:
+        init_metadata_db()
 
-    while _running:
-        try:
-            stats = run_monitoring_cycle()
-            logger.debug("Worker cycle completed: %s", stats)
-            backoff = interval
-        except Exception as exc:
-            logger.exception("Worker cycle failed (retrying in %ss): %s", backoff, exc)
-            time.sleep(backoff)
-            backoff = min(300, backoff * 2)
-            continue
+        while _running:
+            try:
+                stats = run_monitoring_cycle()
+                logger.debug("Worker cycle completed: %s", stats)
+                backoff = interval
+            except Exception as exc:
+                logger.exception("Worker cycle failed (retrying in %ss): %s", backoff, exc)
+                time.sleep(backoff)
+                backoff = min(300, backoff * 2)
+                continue
 
-        slept = 0
-        while _running and slept < interval:
-            time.sleep(1)
-            slept += 1
+            slept = 0
+            while _running and slept < interval:
+                time.sleep(1)
+                slept += 1
+    finally:
+        dispose_metadata_engines()
 
     logger.info("NexusGuard monitor worker stopped.")
     return 0

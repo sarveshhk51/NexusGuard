@@ -18,11 +18,11 @@ Python FastAPI backend powering NexusGuard authentication, three-tier RBAC (`adm
 1. Push the `backend` branch to GitHub.
 2. In Render, create a **Managed PostgreSQL** instance (`nexusguard-postgres`).
 3. Create a **Web Service** from `backend` branch (`Root Directory`: `.` on the `backend` branch, or `backend` when deploying from `main`):
-   - **Runtime**: Python 3.11+
+   - **Runtime**: Python `3.12.8` (`.python-version`) with single `psycopg[binary]` v3 PostgreSQL driver
    - **Build Command**: `pip install -r requirements.txt`
    - **Pre-Deploy Command**: `python -m app.compat.migrate`
    - **Start Command**: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-   - **Health Check Path**: `/health`
+   - **Health Check Path**: `/health` (returns `process: "ok"` and `database: "connected"` / `503` if DB unreachable)
 4. Create a **Background Worker** from the same `backend` branch:
    - **Build Command**: `pip install -r requirements.txt`
    - **Start Command**: `python -m app.worker`
