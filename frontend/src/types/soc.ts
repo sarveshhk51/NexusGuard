@@ -36,12 +36,14 @@ export interface MonitoredSite {
   id: number;
   tenant_id: number;
   name: string;
+  description?: string | null;
   url: string;
   domain: string;
   runtime: string;
   runtime_label: string;
   verification_method: 'well_known' | 'dns_txt';
   verification_token: string | null;
+  verification_token_expires_at?: string | null;
   verification_record: string;
   verification_value: string | null;
   domain_verified: boolean;
