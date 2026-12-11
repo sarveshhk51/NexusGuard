@@ -358,3 +358,122 @@ def test_blocklist_cache_invalidation_and_openapi_flag(monkeypatch, db_session):
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_infrastructure_cidr_validation_and_env_resolution(monkeypatch):
+    from app.compat.infrastructure import (
+        InfrastructureConfigError,
+        detect_database_provider,
+        load_infrastructure_settings,
+        parse_and_validate_cidrs,
+    )
+
+    # Valid Render Singapore outbound CIDRs
+    nets = parse_and_validate_cidrs("74.220.52.0/24, 74.220.60.0/24")
+    assert [str(n) for n in nets] == ["74.220.52.0/24", "74.220.60.0/24"]
+
+    # Reject malformed, host-bit-set, unmasked IP, and wildcard 0.0.0.0/0 CIDRs
+    for bad in ("74.220.52.1", "74.220.52.5/24", "not-a-cidr", "0.0.0.0/0", "::/0"):
+        with pytest.raises(InfrastructureConfigError):
+            parse_and_validate_cidrs(bad)
+
+    # Local dev preserves localhost URL cleanly
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.delenv("NEXUSGUARD_BASE_URL", raising=False)
+    monkeypatch.delenv("NEXUSGUARD_API_BASE_URL", raising=False)
+    monkeypatch.delenv("RENDER_SERVICE_ID", raising=False)
+    monkeypatch.delenv("RENDER_NETWORK_CIDRS", raising=False)
+    dev_cfg = load_infrastructure_settings()
+    assert dev_cfg.is_production is False
+    assert dev_cfg.base_url == "http://127.0.0.1:8000"
+    assert dev_cfg.health_check_url == "http://127.0.0.1:8000/health"
+
+    # Production config validates service ID, HTTPS URLs, CIDRs, and CORS origins
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("RENDER_SERVICE_ID", "srv-dce2fonavr4c738lsb40")
+    monkeypatch.setenv("NEXUSGUARD_BASE_URL", "https://nexusguard-1.onrender.com")
+    monkeypatch.setenv("NEXUSGUARD_API_BASE_URL", "https://nexusguard-1.onrender.com")
+    monkeypatch.setenv("RENDER_NETWORK_CIDRS", "74.220.52.0/24,74.220.60.0/24")
+    monkeypatch.setenv("RENDER_API_KEY", "rnd_secret_never_leak_token")
+    prod_cfg = load_infrastructure_settings()
+    assert prod_cfg.is_production is True
+    assert prod_cfg.render_service_id == "srv-dce2fonavr4c738lsb40"
+    assert prod_cfg.health_check_url == "https://nexusguard-1.onrender.com/health"
+    assert len(prod_cfg.network_cidrs) == 2
+    assert prod_cfg.render_api_configured is True
+    summary = prod_cfg.sanitized_summary()
+    assert "rnd_secret_never_leak_token" not in str(summary)
+    assert summary["network_egress_cidrs"][0]["direction"] == "outbound_egress"
+
+    # Reject invalid Render service ID & non-HTTPS prod URL
+    monkeypatch.setenv("RENDER_SERVICE_ID", "invalid-id")
+    with pytest.raises(InfrastructureConfigError):
+        load_infrastructure_settings()
+
+    monkeypatch.setenv("RENDER_SERVICE_ID", "srv-dce2fonavr4c738lsb40")
+    monkeypatch.setenv("NEXUSGUARD_BASE_URL", "http://nexusguard-1.onrender.com")
+    with pytest.raises(InfrastructureConfigError):
+        load_infrastructure_settings()
+
+    # CORS picks up NEXUSGUARD_BASE_URL automatically
+    monkeypatch.setenv("NEXUSGUARD_BASE_URL", "https://nexusguard-1.onrender.com")
+    monkeypatch.setenv("CORS_ORIGINS", "https://portal.vercel.app")
+    origins = resolve_allowed_origins()
+    assert "https://nexusguard-1.onrender.com" in origins
+    assert "https://portal.vercel.app" in origins
+
+    # Provider detection stays host-safe
+    assert detect_database_provider("postgresql+psycopg://u:p@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres") == "supabase"
+    assert detect_database_provider("postgresql+psycopg://u:p@db.ref.supabase.co:5432/postgres") == "supabase"
+    assert detect_database_provider("sqlite:///nexusguard_metadata.db") == "sqlite"
+
+
+def test_admin_system_infrastructure_endpoint_rbac_and_secret_safety(db_session, monkeypatch):
+    from fastapi import FastAPI
+    from app.auth.dependencies import get_current_user
+    from app.main import get_system_infrastructure
+
+    svc = AuthService(db_session)
+    viewer = svc.provision_user(
+        email="infra-viewer@nexusguard.local",
+        password="InfraPassword!2026",
+        full_name="Infra Viewer",
+        tenant_slug="infra-tenant",
+        tenant_name="Infra Corp",
+        role="viewer",
+    )
+    admin = svc.provision_user(
+        email="infra-admin@nexusguard.local",
+        password="InfraPassword!2026",
+        full_name="Infra Admin",
+        tenant_slug="infra-tenant",
+        tenant_name="Infra Corp",
+        role="admin",
+    )
+
+    monkeypatch.setenv("RENDER_SERVICE_ID", "srv-dce2fonavr4c738lsb40")
+    monkeypatch.setenv("NEXUSGUARD_BASE_URL", "https://nexusguard-1.onrender.com")
+    monkeypatch.setenv("RENDER_NETWORK_CIDRS", "74.220.52.0/24,74.220.60.0/24")
+    monkeypatch.setenv("RENDER_API_KEY", "rnd_secret_token_must_not_expose")
+
+    mini = FastAPI()
+    mini.get("/api/system/infrastructure")(get_system_infrastructure)
+    mini.dependency_overrides[get_db] = lambda: (yield db_session)
+
+    # Viewer forbidden
+    mini.dependency_overrides[get_current_user] = lambda: viewer
+    with TestClient(mini) as c_viewer:
+        assert c_viewer.get("/api/system/infrastructure").status_code == 403
+
+    # Admin permitted and never leaks RENDER_API_KEY
+    mini.dependency_overrides[get_current_user] = lambda: admin
+    with TestClient(mini) as c_admin:
+        res = c_admin.get("/api/system/infrastructure")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["render_service_id"] == "srv-dce2fonavr4c738lsb40"
+        assert body["base_url"] == "https://nexusguard-1.onrender.com"
+        assert body["render_api_configured"] is True
+        assert "rnd_secret_token_must_not_expose" not in str(body)

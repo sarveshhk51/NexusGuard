@@ -8,7 +8,7 @@ import logging
 import os
 from typing import List
 
-from fastapi import FastAPI, status
+from fastapi import Depends, FastAPI, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import text
@@ -19,6 +19,14 @@ from app.compat.database_adapter import (
     get_metadata_engine,
     init_metadata_db,
 )
+from app.compat.infrastructure import (
+    InfrastructureConfigError,
+    detect_database_provider,
+    fetch_render_service_status,
+    load_infrastructure_settings,
+)
+from app.auth.dependencies import require_roles
+from app.auth.models import User
 from app.auth.security import IS_PRODUCTION, SESSION_SECRET
 from app.auth.router import router as auth_router
 from app.onboarding.router import router as sites_router
@@ -73,6 +81,8 @@ def resolve_allowed_origins() -> List[str]:
         "VERCEL_BRANCH_URL",
         "VERCEL_PROJECT_PRODUCTION_URL",
         "RENDER_EXTERNAL_URL",
+        "NEXUSGUARD_BASE_URL",
+        "NEXUSGUARD_API_BASE_URL",
     ):
         val = os.getenv(host_env, "").strip().rstrip("/")
         if val:
@@ -84,7 +94,20 @@ def resolve_allowed_origins() -> List[str]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Controlled startup initialization (DB validation, migrations, worker) and shutdown disposal."""
+    """Controlled startup initialization (infrastructure & DB validation, migrations, worker) and shutdown disposal."""
+    try:
+        infra = load_infrastructure_settings()
+        app.state.infrastructure = infra
+        logger.info(
+            "NexusGuard infrastructure validated (env=%s, render_service_id=%s, egress_cidrs=%d)",
+            infra.environment,
+            infra.render_service_id or "none",
+            len(infra.network_cidrs),
+        )
+    except InfrastructureConfigError as exc:
+        logger.critical("Startup aborted due to invalid infrastructure configuration: %s", exc)
+        raise
+
     try:
         init_metadata_db()
     except DatabaseConfigError as exc:
@@ -179,14 +202,16 @@ def root():
 
 @app.get("/health", tags=["System"])
 @app.get("/api/health", tags=["System"])
-def health_check():
+def health_check(request: Request):
     """
-    Production health verification reporting process status, database connectivity,
+    Production health verification reporting process status, database/Supabase connectivity,
     and subsystem availability without exposing credentials or internal connection details.
     """
     db_ok = False
+    db_provider = "unconfigured"
     try:
         eng = get_metadata_engine()
+        db_provider = detect_database_provider(str(eng.url))
         with eng.connect() as conn:
             conn.execute(text("SELECT 1"))
         db_ok = True
@@ -195,6 +220,12 @@ def health_check():
     except Exception as exc:
         logger.error("Health check database probe failed: %s", exc.__class__.__name__)
 
+    infra = getattr(request.app.state, "infrastructure", None) or load_infrastructure_settings()
+    supabase_status = (
+        ("connected" if db_ok else "disconnected")
+        if db_provider == "supabase"
+        else ("not_configured" if db_provider in ("unconfigured", "sqlite") else db_provider)
+    )
     worker_mode = (
         "in_process"
         if os.getenv("ENABLE_IN_PROCESS_WORKER", "false").strip().lower() == "true"
@@ -203,7 +234,10 @@ def health_check():
     payload = {
         "status": "healthy" if db_ok else "unhealthy",
         "process": "ok",
+        "api_responsive": True,
+        "environment": infra.environment,
         "database": "connected" if db_ok else "disconnected",
+        "supabase": supabase_status,
         "service": "NexusGuard Unified Cyber Deception Platform",
         "subsystems": {
             "auth": "available" if db_ok else "degraded",
@@ -218,3 +252,30 @@ def health_check():
     if not db_ok:
         return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)
     return payload
+
+
+@app.get("/api/system/infrastructure", tags=["System"])
+async def get_system_infrastructure(
+    request: Request,
+    verify_render: bool = Query(False, description="Optionally query Render REST API if RENDER_API_KEY is configured"),
+    current_user: User = Depends(require_roles("admin")),
+):
+    """
+    Admin-only production infrastructure & network CIDR diagnostics.
+    Never exposes RENDER_API_KEY, Supabase passwords, or connection strings.
+    """
+    infra = getattr(request.app.state, "infrastructure", None) or load_infrastructure_settings()
+    summary = infra.sanitized_summary()
+
+    db_provider = "unconfigured"
+    try:
+        eng = get_metadata_engine()
+        db_provider = detect_database_provider(str(eng.url))
+    except Exception:
+        pass
+    summary["database_provider"] = db_provider
+
+    if verify_render:
+        summary["render_live_status"] = await fetch_render_service_status(infra)
+
+    return summary
