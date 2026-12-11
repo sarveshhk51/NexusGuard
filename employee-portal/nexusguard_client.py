@@ -348,6 +348,7 @@ class EmployeePortalNexusGuardClient:
         schema_name: Optional[str] = None,
         table_name: Optional[str] = None,
         device_session_id: Optional[str] = None,
+        device_id: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if not self.is_configured():
@@ -356,6 +357,8 @@ class EmployeePortalNexusGuardClient:
         merged_meta = dict(metadata or {})
         if device_session_id:
             merged_meta["device_session_id"] = device_session_id
+        if device_id:
+            merged_meta["device_id"] = device_id
 
         body: Dict[str, Any] = {
             "event_type": event_type,
@@ -366,6 +369,7 @@ class EmployeePortalNexusGuardClient:
             "schema_name": schema_name,
             "table_name": table_name,
             "device_session_id": device_session_id,
+            "device_id": device_id,
             "status_code": status_code,
             "detection_reason": detection_reason[:1000],
             "payload_snippet": payload_snippet[:4000] if payload_snippet else None,
@@ -392,3 +396,64 @@ class EmployeePortalNexusGuardClient:
             return {"accepted": False, "status": "Rejected", "error": f"HTTP {resp.status_code}: {resp.text[:200]}"}
         except Exception as exc:
             return {"accepted": False, "status": "Connection error", "error": str(exc)}
+
+    async def _post_device_payload(self, endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.is_configured():
+            return {"ok": False, "status": "NexusGuard not connected"}
+        body = dict(payload)
+        if self.site_domain:
+            body["site_domain"] = self.site_domain
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                resp = await client.post(
+                    f"{self.ingest_url}{endpoint}",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-NexusGuard-Key": self.api_key,
+                    },
+                    json=body,
+                )
+            if resp.status_code in (200, 201):
+                return {"ok": True, "response": resp.json()}
+            return {"ok": False, "status": "Rejected", "error": f"HTTP {resp.status_code}"}
+        except Exception as exc:
+            return {"ok": False, "status": "Connection error", "error": str(exc)}
+
+    async def register_device(
+        self,
+        *,
+        device_id: str,
+        observed_ip: Optional[str],
+        user_agent: Optional[str],
+        device_name: str = "Employee Portal Browser",
+        device_type: str = "browser",
+        registration_source: str = "browser_installation",
+    ) -> Dict[str, Any]:
+        return await self._post_device_payload(
+            "/api/ingest/devices/register",
+            {
+                "device_id": device_id,
+                "device_name": device_name,
+                "client_ip": observed_ip,
+                "user_agent": user_agent,
+                "registration_source": "browser_installation" if registration_source not in ("browser_installation", "endpoint_agent", "target_service") else registration_source,
+            },
+        )
+
+    async def send_device_heartbeat(
+        self,
+        *,
+        device_id: str,
+        observed_ip: Optional[str],
+        user_agent: Optional[str],
+        device_name: Optional[str] = None,
+        registration_source: str = "browser_installation",
+    ) -> Dict[str, Any]:
+        return await self._post_device_payload(
+            "/api/ingest/devices/heartbeat",
+            {
+                "device_id": device_id,
+                "client_ip": observed_ip,
+                "user_agent": user_agent,
+            },
+        )
