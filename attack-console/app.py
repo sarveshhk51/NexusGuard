@@ -85,12 +85,17 @@ def _is_production() -> bool:
 
 
 def _nexusguard_backend_url() -> str:
-    for env_name in ("NEXUSGUARD_BACKEND_URL", "NEXUSGUARD_INGEST_URL"):
+    for env_name in (
+        "NEXUSGUARD_BACKEND_URL",
+        "NEXUSGUARD_API_BASE_URL",
+        "NEXUSGUARD_BASE_URL",
+        "NEXUSGUARD_INGEST_URL",
+    ):
         configured = os.getenv(env_name, "").strip().rstrip("/")
         if configured:
             return configured
     if _is_production():
-        return ""
+        return "https://nexusguard-1.onrender.com"
     return "http://127.0.0.1:8000"
 
 
