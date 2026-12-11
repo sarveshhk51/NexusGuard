@@ -4,10 +4,12 @@
  * and sends credentialed HttpOnly session cookies cleanly across environments.
  */
 
+const DEFAULT_PROD_API_BASE = 'https://nexusguard-1.onrender.com';
+
 const rawApiBase = (
   import.meta.env.VITE_API_BASE_URL ||
   import.meta.env.VITE_API_URL ||
-  ''
+  (import.meta.env.PROD ? DEFAULT_PROD_API_BASE : '')
 ).trim();
 
 export const API_BASE_URL = rawApiBase.replace(/\/+$/, '');
