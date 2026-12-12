@@ -1,42 +1,15 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "services": {
-    "nexusguard-backend": {
-      "root": "backend",
-      "framework": "fastapi",
-      "entrypoint": "app.main:app"
-    },
     "employee-portal": {
       "root": "employee-portal",
       "framework": "fastapi",
-      "entrypoint": "app:app",
-      "bindings": [
-        {
-          "type": "service",
-          "service": "nexusguard-backend",
-          "format": "url",
-          "env": "NEXUSGUARD_INGEST_URL"
-        }
-      ]
+      "entrypoint": "app:app"
     },
     "attack-console": {
       "root": "attack-console",
       "framework": "fastapi",
-      "entrypoint": "app:app",
-      "bindings": [
-        {
-          "type": "service",
-          "service": "employee-portal",
-          "format": "url",
-          "env": "TARGET_PORTAL_URL"
-        },
-        {
-          "type": "service",
-          "service": "nexusguard-backend",
-          "format": "url",
-          "env": "NEXUSGUARD_BACKEND_URL"
-        }
-      ]
+      "entrypoint": "app:app"
     },
     "frontend": {
       "root": "frontend",
@@ -46,15 +19,7 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": {
-        "service": "nexusguard-backend"
-      }
-    },
-    {
-      "source": "/ws/(.*)",
-      "destination": {
-        "service": "nexusguard-backend"
-      }
+      "destination": "https://nexusguard-1.onrender.com/api/$1"
     },
     {
       "source": "/demo/(.*)",
