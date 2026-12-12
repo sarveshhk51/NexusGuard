@@ -255,13 +255,24 @@ export const SecurityPostureCard: React.FC<SecurityPostureCardProps> = ({
   const config = getPostureConfig();
   const PostureIcon = config.icon;
 
+  const hasAttackButtons =
+    showAttackActions &&
+    (controls.show_confirm_incident ||
+      (controls.show_check_integration && Boolean(onRunDiagnostic)) ||
+      Boolean(inc?.allowed_transitions?.includes('Controlled')) ||
+      Boolean(
+        selectedSite &&
+          onMarkHealthy &&
+          (activeBlockedCount > 0 || inc?.allowed_transitions?.includes('Safe'))
+      ));
+
   return (
     <section
       aria-label="Website security posture"
       className={`rounded-xl border p-4 sm:p-5 transition-colors space-y-3 ${config.container}`}
     >
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div className="flex items-start gap-3.5 min-w-0">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 lg:gap-6">
+        <div className="flex items-start gap-3.5 flex-1 min-w-0">
           <div className={`w-10 h-10 rounded-lg border flex items-center justify-center shrink-0 mt-0.5 ${config.iconWrap}`}>
             <PostureIcon className={`w-5 h-5 ${config.iconSpin ? 'animate-spin' : ''}`} aria-hidden="true" />
           </div>
@@ -325,10 +336,10 @@ export const SecurityPostureCard: React.FC<SecurityPostureCardProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-4 lg:gap-5 shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-soc-border/70">
-          <div className="flex items-center gap-5">
+        <div className="flex flex-wrap items-center justify-between lg:justify-end gap-x-5 gap-y-2.5 w-full lg:w-[390px] xl:w-[440px] shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-soc-border/70">
+          <div className="flex items-center gap-5 shrink-0">
             <div>
-              <div className="text-xs text-slate-300">Critical alerts</div>
+              <div className="text-xs text-slate-300 whitespace-nowrap">Critical alerts</div>
               <div className="font-display text-2xl font-bold tabular-nums text-slate-50 leading-tight">
                 {isConnected ? criticalAlerts : '—'}
               </div>
@@ -337,21 +348,21 @@ export const SecurityPostureCard: React.FC<SecurityPostureCardProps> = ({
             <div className="h-8 w-px bg-soc-border-strong" aria-hidden="true" />
 
             <div>
-              <div className="text-xs text-slate-300">Active threats</div>
+              <div className="text-xs text-slate-300 whitespace-nowrap">Active threats</div>
               <div className="font-display text-2xl font-bold tabular-nums text-slate-50 leading-tight">
                 {isConnected ? activeThreats : '—'}
               </div>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center justify-start lg:justify-end gap-2 max-w-full">
             {/* Attack-state-gated Confirm Incident & Check Integration Setup buttons */}
             {showAttackActions && controls.show_confirm_incident && (
               <button
                 type="button"
                 disabled={!controls.enable_confirm_incident || transitionBusy}
                 onClick={handleConfirmIncident}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-red-950/70 hover:bg-red-900 disabled:opacity-50 disabled:cursor-not-allowed text-red-100 border border-red-700/80 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 bg-red-950/70 hover:bg-red-900 disabled:opacity-50 disabled:cursor-not-allowed text-red-100 border border-red-700/80 cursor-pointer"
               >
                 <CheckCircle2 className="w-3.5 h-3.5 text-red-300" aria-hidden="true" />
                 <span>
@@ -369,7 +380,7 @@ export const SecurityPostureCard: React.FC<SecurityPostureCardProps> = ({
                 type="button"
                 disabled={!controls.enable_check_integration || diagBusy}
                 onClick={handleDiagnostic}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-soc-surface hover:bg-soc-elevated disabled:opacity-50 disabled:cursor-not-allowed text-slate-200 border border-soc-border-strong cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 bg-soc-surface hover:bg-soc-elevated disabled:opacity-50 disabled:cursor-not-allowed text-slate-200 border border-soc-border-strong cursor-pointer"
               >
                 <Wrench className="w-3.5 h-3.5 text-blue-300" aria-hidden="true" />
                 <span>{diagBusy ? 'Running diagnostic...' : 'Check Integration Setup'}</span>
@@ -381,7 +392,7 @@ export const SecurityPostureCard: React.FC<SecurityPostureCardProps> = ({
                 type="button"
                 disabled={transitionBusy}
                 onClick={() => handleTransition('Controlled')}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-amber-950/70 hover:bg-amber-900 disabled:opacity-50 text-amber-200 border border-amber-700/70 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 bg-amber-950/70 hover:bg-amber-900 disabled:opacity-50 text-amber-200 border border-amber-700/70 cursor-pointer"
               >
                 <Shield className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Mark Controlled</span>
@@ -396,7 +407,7 @@ export const SecurityPostureCard: React.FC<SecurityPostureCardProps> = ({
                   type="button"
                   disabled={markingHealthy || transitionBusy}
                   onClick={onMarkHealthy}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white border border-emerald-400/60 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white border border-emerald-400/60 cursor-pointer"
                 >
                   <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>{markingHealthy ? 'Declaring Safe...' : 'Declare Safe & Healthy'}</span>
@@ -406,10 +417,12 @@ export const SecurityPostureCard: React.FC<SecurityPostureCardProps> = ({
             <button
               type="button"
               onClick={config.onCta}
-              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer shrink-0 ${config.ctaClass}`}
+              className={`inline-flex items-center gap-2 rounded-lg font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                hasAttackButtons ? 'px-3 py-1.5 text-xs font-semibold' : 'px-4 py-2.5 text-sm'
+              } ${config.ctaClass}`}
             >
               <span>{config.ctaLabel}</span>
-              <ArrowRight className="w-4 h-4" aria-hidden="true" />
+              <ArrowRight className={hasAttackButtons ? 'w-3.5 h-3.5' : 'w-4 h-4'} aria-hidden="true" />
             </button>
           </div>
         </div>
