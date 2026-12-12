@@ -10,22 +10,45 @@
 
 const DEFAULT_PROD_API_BASE = 'https://nexusguard-1.onrender.com';
 
-const rawApiBase = (
-  import.meta.env.VITE_API_BASE_URL ||
-  import.meta.env.VITE_API_URL ||
-  (import.meta.env.PROD ? DEFAULT_PROD_API_BASE : '')
-).trim();
+function resolveApiBaseUrl(): string {
+  const configured = (
+    import.meta.env.VITE_API_BASE_URL ||
+    import.meta.env.VITE_API_URL ||
+    ''
+  ).trim().replace(/\/+$/, '');
 
-export const API_BASE_URL = rawApiBase.replace(/\/+$/, '');
+  if (import.meta.env.PROD) {
+    const isInvalidProdOverride =
+      !configured ||
+      configured === '/' ||
+      configured.includes('localhost') ||
+      configured.includes('127.0.0.1') ||
+      configured.includes('nexusguard-main.vercel.app');
+    return isInvalidProdOverride ? DEFAULT_PROD_API_BASE : configured;
+  }
+
+  return configured;
+}
+
+export const API_BASE_URL = resolveApiBaseUrl();
 
 function resolveWsBaseUrl(): string {
   const explicitWs = (
     import.meta.env.VITE_WS_BASE_URL ||
     import.meta.env.VITE_WS_URL ||
     ''
-  ).trim();
+  ).trim().replace(/\/+$/, '');
+
   if (explicitWs) {
-    return explicitWs.replace(/\/+$/, '');
+    if (
+      import.meta.env.PROD &&
+      (explicitWs.includes('localhost') ||
+        explicitWs.includes('127.0.0.1') ||
+        explicitWs.includes('nexusguard-main.vercel.app'))
+    ) {
+      return `${DEFAULT_PROD_API_BASE.replace(/^https:\/\//i, 'wss://')}/ws`;
+    }
+    return explicitWs;
   }
   if (API_BASE_URL) {
     return `${API_BASE_URL.replace(/^http(s?):\/\//i, 'ws$1://')}/ws`;
