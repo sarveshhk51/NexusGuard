@@ -8,10 +8,12 @@ import base64
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 import secrets
 import sqlite3
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -289,6 +291,101 @@ def authenticate_portal_user(email: str, password: str, state_path: Path = AUTH_
         conn.close()
 
 
+def _is_placeholder_secret(val: str) -> bool:
+    v = (val or "").strip()
+    return not v or v.startswith("<") or ">" in v or "your_" in v.lower()
+
+
+def _get_session_signing_secret(state_path: Path = AUTH_STATE_DB_PATH) -> bytes:
+    """Resolve deterministic HMAC signing key shared across serverless portal instances."""
+    for env_name in ("PORTAL_SESSION_SECRET", "NEXUSGUARD_API_KEY"):
+        candidate = os.getenv(env_name, "").strip()
+        if not _is_placeholder_secret(candidate):
+            return hashlib.sha256(f"ng-portal-session::{candidate}".encode("utf-8")).digest()
+
+    conn = get_state_conn(state_path)
+    try:
+        row = conn.execute(
+            "SELECT revoked_reason FROM portal_sessions WHERE session_token = '__local_hmac_key__'"
+        ).fetchone()
+        if row and row["revoked_reason"]:
+            return hashlib.sha256(row["revoked_reason"].encode("utf-8")).digest()
+        generated = secrets.token_urlsafe(32)
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO portal_sessions
+                (session_token, device_session_id, user_email, role, source_ip, is_lab_session, is_revoked, revoked_reason, created_at)
+            VALUES ('__local_hmac_key__', '__local_hmac_key__', '', '', '', 0, 1, ?, ?)
+            """,
+            (generated, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT revoked_reason FROM portal_sessions WHERE session_token = '__local_hmac_key__'"
+        ).fetchone()
+        raw_secret = (row["revoked_reason"] if row and row["revoked_reason"] else generated)
+        return hashlib.sha256(raw_secret.encode("utf-8")).digest()
+    finally:
+        conn.close()
+
+
+def _sign_portal_session_token(claims: Dict[str, Any], *, state_path: Path = AUTH_STATE_DB_PATH) -> str:
+    payload_bytes = json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=")
+    sig = hmac.new(
+        _get_session_signing_secret(state_path),
+        f"v1.{payload_b64}".encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"v1.{payload_b64}.{sig_b64}"
+
+
+def _verify_signed_portal_session_token(
+    token: str,
+    *,
+    state_path: Path = AUTH_STATE_DB_PATH,
+) -> Optional[Dict[str, Any]]:
+    if not token or not token.startswith("v1."):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    _, payload_b64, sig_b64 = parts
+    try:
+        expected_sig = hmac.new(
+            _get_session_signing_secret(state_path),
+            f"v1.{payload_b64}".encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+        padded_sig = sig_b64 + "=" * (-len(sig_b64) % 4)
+        provided_sig = base64.urlsafe_b64decode(padded_sig.encode("ascii"))
+        if not hmac.compare_digest(expected_sig, provided_sig):
+            return None
+        padded_payload = payload_b64 + "=" * (-len(payload_b64) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded_payload.encode("ascii")).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(claims, dict):
+        return None
+    exp = claims.get("exp")
+    if isinstance(exp, (int, float)) and time.time() > float(exp):
+        return None
+    if not claims.get("user_email") or not claims.get("role") or not claims.get("device_session_id"):
+        return None
+    return {
+        "session_token": token,
+        "device_session_id": str(claims["device_session_id"]),
+        "user_email": str(claims["user_email"]),
+        "role": str(claims["role"]),
+        "source_ip": str(claims.get("source_ip") or "unavailable"),
+        "is_lab_session": 1 if claims.get("is_lab_session") else 0,
+        "is_revoked": 0,
+        "revoked_reason": None,
+        "created_at": str(claims.get("created_at") or datetime.now(timezone.utc).isoformat()),
+    }
+
+
 def create_portal_session(
     *,
     user_email: str,
@@ -297,10 +394,24 @@ def create_portal_session(
     is_lab_session: bool = False,
     state_path: Path = AUTH_STATE_DB_PATH,
 ) -> Dict[str, Any]:
-    token = secrets.token_urlsafe(24)
     prefix = "labdev_" if is_lab_session else "portaldev_"
     device_session_id = f"{prefix}{secrets.token_hex(8)}"
     now = datetime.now(timezone.utc).isoformat()
+    now_ts = int(time.time())
+    token = _sign_portal_session_token(
+        {
+            "device_session_id": device_session_id,
+            "user_email": user_email,
+            "role": role,
+            "source_ip": source_ip,
+            "is_lab_session": bool(is_lab_session),
+            "created_at": now,
+            "iat": now_ts,
+            "exp": now_ts + 86400,
+            "jti": secrets.token_hex(8),
+        },
+        state_path=state_path,
+    )
     conn = get_state_conn(state_path)
     try:
         conn.execute(
@@ -353,6 +464,18 @@ def validate_session_or_device(
                 "SELECT * FROM portal_sessions WHERE device_session_id = ?",
                 (device_session_id,),
             ).fetchone()
+
+        if not row and session_token:
+            verified_claims = _verify_signed_portal_session_token(session_token, state_path=state_path)
+            if verified_claims:
+                rev_row = conn.execute(
+                    "SELECT * FROM portal_sessions WHERE device_session_id = ?",
+                    (verified_claims["device_session_id"],),
+                ).fetchone()
+                if rev_row:
+                    row = rev_row
+                else:
+                    return True, "ok", verified_claims
 
         if not row:
             return False, "Session or device identifier not found.", None
