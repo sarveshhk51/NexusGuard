@@ -1232,6 +1232,7 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
     })();
 
     let heartbeatTimer = null;
+    let authEpoch = 0;
 
     function ensureDeviceId() {
       const key = 'ng_emp_device_id';
@@ -1293,6 +1294,7 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
 
     async function handleLogin(e) {
       e.preventDefault();
+      authEpoch += 1;
       document.getElementById('loginError').textContent = '';
       const email = document.getElementById('email').value;
       const password = document.getElementById('password').value;
@@ -1314,9 +1316,11 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
     }
 
     async function loadPortalData() {
+      const myEpoch = authEpoch;
       const devId = ensureDeviceId();
       const hdrs = devId ? { 'X-Device-Id': devId } : {};
       const meRes = await fetch(`${PORTAL_BASE}/api/portal/me`, { headers: hdrs });
+      if (myEpoch !== authEpoch) return;
       if (!meRes.ok) {
         if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
         document.getElementById('loginView').classList.remove('hidden');
@@ -1325,6 +1329,7 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
         return;
       }
       const me = await meRes.json();
+      if (myEpoch !== authEpoch) return;
       document.getElementById('loginView').classList.add('hidden');
       document.getElementById('portalView').classList.remove('hidden');
       document.getElementById('sessionControls').classList.remove('hidden');
@@ -1341,7 +1346,9 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
           ? 'HR Administrator scope: full directory and authorized synthetic compensation view.'
           : 'Employee scope: directory view with restricted visibility to your own compensation only.';
 
+      if (myEpoch !== authEpoch) return;
       const empRes = await fetch(`${PORTAL_BASE}/api/portal/employees`, { headers: hdrs });
+      if (myEpoch !== authEpoch || !empRes.ok) return;
       const empData = await empRes.json();
       const tbody = document.getElementById('employeesBody');
       tbody.innerHTML = '';
@@ -1361,7 +1368,9 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
 
       const payrollCard = document.getElementById('payrollCard');
       if (me.role === 'hr_admin') {
+        if (myEpoch !== authEpoch) return;
         const payRes = await fetch(`${PORTAL_BASE}/api/portal/payroll`, { headers: hdrs });
+        if (myEpoch !== authEpoch) return;
         if (payRes.ok) {
           const payData = await payRes.json();
           const pBody = document.getElementById('payrollBody');
@@ -1385,6 +1394,7 @@ EMPLOYEE_PORTAL_HTML = """<!DOCTYPE html>
     }
 
     async function signOut() {
+      authEpoch += 1;
       if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
       await fetch(`${PORTAL_BASE}/api/portal/logout`, { method: 'POST' });
       await loadPortalData();

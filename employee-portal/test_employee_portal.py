@@ -697,3 +697,49 @@ def test_dynamic_ip_and_browser_device_uuid_tracking(tmp_path, monkeypatch):
         assert any(call[0] == "register" and call[1]["observed_ip"] == "8.8.8.8" for call in recorded_device_calls)
         assert any(call[0] == "heartbeat" and call[1]["observed_ip"] == "2001:4860:4860::8888" for call in recorded_device_calls)
 
+
+def test_serverless_cross_instance_signin_and_signout_emit_no_alerts(tmp_path, monkeypatch):
+    """Normal sign-in and sign-out across ephemeral serverless /tmp instances emit zero alerts."""
+    from portal_db import init_portal_state_db, init_real_employee_database
+
+    real_db = tmp_path / "sl_real.db"
+    state_db_1 = tmp_path / "sl_state_1.db"
+    state_db_2 = tmp_path / "sl_state_2.db"
+    monkeypatch.setenv("NEXUSGUARD_API_KEY", "ng_live_shared_serverless_secret")
+    monkeypatch.setattr(portal_app_mod, "REAL_DB_PATH", real_db)
+    monkeypatch.setattr(portal_app_mod, "AUTH_STATE_DB_PATH", state_db_1)
+    init_real_employee_database(real_db, force_recreate=True)
+    init_portal_state_db(state_db_1)
+    init_portal_state_db(state_db_2)
+
+    captured = []
+
+    async def _fake_report_event(**kwargs):
+        captured.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(portal_app_mod.portal_state.ng_client, "is_configured", lambda: True)
+    monkeypatch.setattr(portal_app_mod.portal_state.ng_client, "report_security_event", _fake_report_event)
+
+    with TestClient(portal_app_mod.app) as client:
+        login_res = client.post(
+            "/api/portal/login",
+            json={"email": "hr.manager@northstar-demo.invalid", "password": "DemoHRPass!2026"},
+        )
+        assert login_res.status_code == 200
+        cookie_val = client.cookies.get("portal_session")
+        assert cookie_val and cookie_val.startswith("v1.")
+
+        # Switch to a brand new ephemeral serverless /tmp state DB (Instance #2)
+        monkeypatch.setattr(portal_app_mod, "AUTH_STATE_DB_PATH", state_db_2)
+
+        assert client.get("/api/portal/me").status_code == 200
+        assert client.get("/api/portal/employees").status_code == 200
+        assert client.get("/api/portal/departments").status_code == 200
+        assert client.get("/api/portal/payroll").status_code == 200
+
+        assert client.post("/api/portal/logout").status_code == 200
+        assert client.get("/api/portal/me").status_code == 401
+        assert len(captured) == 0
+
+
